@@ -67,6 +67,185 @@ class AConv(nn.Module):
         return self.cv1(x)
 
 
+class AConvDW(nn.Module):
+    # Parameter-efficient AConv: decouples the single dense 3x3 stride-2 conv
+    # (which does spatial mixing AND channel mixing in one op, costing
+    # c1*c2*9 weights -- 73,728 for a 64->128 transition) into a depthwise 3x3
+    # stride-2 conv (spatial downsample + genuine 3x3 receptive field, one
+    # filter per channel, NO cross-channel mixing, c1*9 weights) followed by a
+    # pointwise 1x1 conv (channel mixing/expansion c1->c2, no spatial extent,
+    # c1*c2 weights). Total ~8,768 for the same transition -- ~8.4x fewer
+    # params than AConv, while keeping AConv's key property (genuine spatial
+    # receptive field during downsampling) that plain VisionClueMerge's bare
+    # 1x1 projection lacks. Same depthwise-then-pointwise decoupling used to
+    # fix VisionClueMerge (see VisionClueMergeDW), applied here to AConv
+    # itself instead. Drops the avg_pool2d pre-blur -- the depthwise conv's
+    # own stride already handles downsampling directly.
+    def __init__(self, c1, c2):
+        super().__init__()
+        self.dw_conv = nn.Sequential(
+            nn.Conv2d(c1, c1, kernel_size=3, stride=2, padding=1, groups=c1, bias=False),
+            nn.BatchNorm2d(c1),
+        )
+        self.pw_linear = nn.Sequential(
+            nn.Conv2d(c1, c2, kernel_size=1, stride=1, padding=0, bias=False),
+            nn.BatchNorm2d(c2),
+            nn.SiLU(),
+        )
+
+    def forward(self, x):
+        x = self.dw_conv(x)
+        return self.pw_linear(x)
+
+
+class AConvIR(nn.Module):
+    # AConvDW's expand-first fix (MobileNetV2 "inverted residual" ordering).
+    #
+    # AConvDW's depthwise conv runs on the narrow c1 width (e.g. 64 channels)
+    # BEFORE any expansion -- since a depthwise conv gives exactly one filter
+    # per channel (no cross-channel combination), narrow c1 directly caps how
+    # many independent spatial filters it can express. Measured empirically:
+    # AConvDW tracked BELOW VisionClueMergeDW at matched early epochs (8),
+    # despite being cheaper -- VisionClueMergeDW's depthwise runs on
+    # hidden=c1*4 (post-reorg), giving it 4x the independent filters AConvDW's
+    # narrow-first depthwise has access to.
+    #
+    # AConvIR fixes this the standard way (MobileNetV2's inverted residual):
+    # expand (pointwise, c1->c1*expand_ratio) FIRST, THEN depthwise-with-
+    # stride on the WIDE tensor (same capacity advantage VisionClueMergeDW
+    # has), THEN project (pointwise, ->c2). expand_ratio=4 matches
+    # VisionClueMergeDW's own implicit 4x expansion width for a fair,
+    # comparable design. Costs more than AConvDW (~52.7k vs ~9.2k for a
+    # 64->128 transition) but still meaningfully less than AConv (73,984).
+    def __init__(self, c1, c2, expand_ratio=4):
+        super().__init__()
+        c_mid = c1 * expand_ratio
+        self.pw_expand = nn.Sequential(
+            nn.Conv2d(c1, c_mid, kernel_size=1, stride=1, padding=0, bias=False),
+            nn.BatchNorm2d(c_mid),
+            nn.SiLU(),
+        )
+        self.dw_conv = nn.Sequential(
+            nn.Conv2d(c_mid, c_mid, kernel_size=3, stride=2, padding=1, groups=c_mid, bias=False),
+            nn.BatchNorm2d(c_mid),
+            nn.SiLU(),
+        )
+        self.pw_project = nn.Sequential(
+            nn.Conv2d(c_mid, c2, kernel_size=1, stride=1, padding=0, bias=False),
+            nn.BatchNorm2d(c2),
+            nn.SiLU(),
+        )
+
+    def forward(self, x):
+        x = self.pw_expand(x)
+        x = self.dw_conv(x)
+        return self.pw_project(x)
+
+
+class AConvG(nn.Module):
+    # Grouped-conv middle ground between AConv (dense, groups=1, 73,984 params
+    # for a 64->128 transition) and fully-factored depthwise-separable designs
+    # (VisionClueMerge(DW), AConvDW, AConvIR -- all of which SEPARATE spatial
+    # and channel mixing into two sequential steps, and all measured behind
+    # AConv at matched epochs). A grouped conv doesn't separate them at all --
+    # every group still does genuine joint spatial+channel mixing in one
+    # operation, just restricted to a subset of channels rather than all of
+    # them. Tests whether partial joint mixing already captures most of
+    # AConv's advantage at a fraction of the cost (c1*c2*9/groups weights),
+    # rather than assuming full cross-channel mixing is necessary.
+    #
+    # Same avg_pool2d pre-blur as AConv, kept identical -- isolates "groups
+    # count" as the only variable relative to AConv itself, not conflated
+    # with the pre-blur-removal choice AConvDW/AConvIR also made.
+    #
+    # groups must divide both c1 and c2 (standard nn.Conv2d grouped-conv
+    # constraint) -- any divisor of gcd(c1, c2) works; for this backbone's
+    # three transitions (64->128, 128->192, 192->256) that gcd is 64, so any
+    # of groups in {1,2,4,8,16,32,64} is valid at every stage.
+    # groups=4 (default): ~18,432 params for 64->128 -- 4x cheaper than AConv.
+    # groups=8: ~9,216 params -- matched almost exactly to AConvDW's cost, for
+    # a direct same-budget comparison (partial joint mixing vs none).
+    def __init__(self, c1, c2, groups=4):
+        super().__init__()
+        self.cv1 = Conv(c1, c2, 3, 2, 1, g=groups)
+
+    def forward(self, x):
+        x = torch.nn.functional.avg_pool2d(x, 2, 1, 0, False, True)
+        return self.cv1(x)
+
+
+class VisionClueMerge(nn.Module):
+    # Lossless space-to-depth downsample (ported from Mamba-YOLO's mamba_yolo.py,
+    # unmodified) -- alternative to AConv. AConv's strided 3x3 conv mixes and
+    # subsamples in one lossy operation; this reorganizes every pixel into
+    # channels first (zero params, bijective, nothing discarded), then a
+    # learned 1x1 conv projects the widened (4x) channel count to c2. Same
+    # (c1, c2) calling convention as AConv/Conv -- c1 auto-injected by
+    # parse_model, c2 is the only YAML arg.
+    def __init__(self, c1, c2):
+        super().__init__()
+        self.hidden = int(c1 * 4)
+        self.pw_linear = nn.Sequential(
+            nn.Conv2d(self.hidden, c2, kernel_size=1, stride=1, padding=0),
+            nn.BatchNorm2d(c2),
+            nn.SiLU()
+        )
+
+    def forward(self, x):
+        y = torch.cat([
+            x[..., ::2, ::2],
+            x[..., 1::2, ::2],
+            x[..., ::2, 1::2],
+            x[..., 1::2, 1::2]
+        ], dim=1)
+        return self.pw_linear(y)
+
+
+class VisionClueMergeDW(nn.Module):
+    # VisionClueMerge + a depthwise 3x3 conv before the existing 1x1 projection.
+    #
+    # Plain VisionClueMerge's pw_linear is a bare 1x1 conv -- zero spatial
+    # receptive field of its own, every output pixel only ever combines the one
+    # 2x2 patch reorganized into it, never neighboring patches. AConv, by
+    # contrast, has genuine 3x3 spatial mixing baked into its downsampling conv.
+    # Measured empirically: plain VisionClueMerge lags AConv by ~2pt
+    # mAP@0.5:0.95, persistent (not closing) across epochs 23-62 of a
+    # 100-epoch run -- this is the fix for that specific, diagnosed gap.
+    #
+    # Uses a depthwise 3x3 (one filter per channel, no cross-channel mixing),
+    # not a dense 3x3 -- same depthwise-then-pointwise decomposition LSBlock
+    # itself already uses elsewhere in Mamba-YOLO. Cheap: adds hidden*9 params
+    # (~2.3k for a typical transition) vs. a dense 3x3 replacing pw_linear
+    # entirely, which would cost ~9x more and erase VisionClueMerge's cost
+    # advantage over AConv entirely.
+    #
+    # Same (c1, c2) calling convention as AConv/VisionClueMerge -- c1
+    # auto-injected by parse_model, c2 is the only required YAML arg.
+    def __init__(self, c1, c2):
+        super().__init__()
+        self.hidden = int(c1 * 4)
+        self.dw_conv = nn.Sequential(
+            nn.Conv2d(self.hidden, self.hidden, kernel_size=3, padding=1,
+                      groups=self.hidden, bias=False),
+            nn.BatchNorm2d(self.hidden),
+        )
+        self.pw_linear = nn.Sequential(
+            nn.Conv2d(self.hidden, c2, kernel_size=1, stride=1, padding=0),
+            nn.BatchNorm2d(c2),
+            nn.SiLU()
+        )
+
+    def forward(self, x):
+        y = torch.cat([
+            x[..., ::2, ::2],
+            x[..., 1::2, ::2],
+            x[..., ::2, 1::2],
+            x[..., 1::2, 1::2]
+        ], dim=1)
+        y = self.dw_conv(y)
+        return self.pw_linear(y)
+
+
 class ADown(nn.Module):
     def __init__(self, c1, c2):  # ch_in, ch_out, shortcut, kernels, groups, expand
         super().__init__()

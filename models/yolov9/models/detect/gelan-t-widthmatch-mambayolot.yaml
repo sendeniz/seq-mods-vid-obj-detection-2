@@ -1,0 +1,103 @@
+# GELAN plain-CNN baseline, channel widths narrowed from gelan-s to match
+# Mamba-YOLO-T exactly at every stage (P2=32,P3=64,P4=128,P5=256, pulled
+# directly from their vendored yaml + width=0.25 scale multiplier), same
+# approach as the Hyena T-scale variant. RepNCSPELAN4 n=3 (depth) kept
+# unchanged throughout, matching gelan-s exactly on that axis.
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+anchors: 3
+backbone:
+- - -1
+  - 1
+  - Conv
+  - [16, 3, 2]
+- - -1
+  - 1
+  - Conv
+  - [32, 3, 2]
+- - -1
+  - 1
+  - ELAN1
+  - [32, 32, 16]
+- - -1
+  - 1
+  - AConv
+  - [64]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [64, 64, 32, 3]
+- - -1
+  - 1
+  - AConv
+  - [128]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [128, 128, 64, 3]
+- - -1
+  - 1
+  - AConv
+  - [256]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [256, 256, 128, 3]
+head:
+- - -1
+  - 1
+  - SPPELAN
+  - [256, 128]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 6]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [128, 128, 64, 3]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 4]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [64, 64, 32, 3]
+- - -1
+  - 1
+  - AConv
+  - [48]
+- - [-1, 12]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [128, 128, 64, 3]
+- - -1
+  - 1
+  - AConv
+  - [96]
+- - [-1, 9]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [256, 256, 128, 3]
+- - [15, 18, 21]
+  - 1
+  - DDetect
+  - [nc]

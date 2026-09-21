@@ -237,11 +237,27 @@ class End2End(nn.Module):
 def attempt_load(weights, device=None, inplace=True, fuse=True):
     # Loads an ensemble of models weights=[a,b,c] or a single model weights=[a] or weights=a
     from models.yolo import Detect, Model
+    from utils.general import check_dataset, intersect_dicts
 
     model = Ensemble()
     for w in weights if isinstance(weights, list) else [weights]:
-        ckpt = torch.load(attempt_download(w), map_location='cpu')  # load
-        ckpt = (ckpt.get('ema') or ckpt['model']).to(device).float()  # FP32 model
+        full_ckpt = torch.load(attempt_download(w), map_location='cpu')  # load
+        sd = full_ckpt.get('ema') or full_ckpt['model']
+        if isinstance(sd, dict):
+            # ckpt['model']/['ema'] is a half-precision state_dict, not a Model
+            # (see _safe_half_state_dict in train_backup.py) -- rebuild the architecture
+            # from the checkpoint's saved cfg and load the weights onto it
+            opt = full_ckpt['opt']
+            ckpt = Model(opt['cfg'], ch=3, nc=None).to(device)
+            csd = {k: v.float() for k, v in sd.items()}
+            csd = intersect_dicts(csd, ckpt.state_dict())
+            ckpt.load_state_dict(csd, strict=False)
+            try:
+                ckpt.names = check_dataset(opt['data'])['names']
+            except Exception:
+                pass
+        else:
+            ckpt = sd.to(device).float()  # FP32 model
 
         # Model compatibility updates
         if not hasattr(ckpt, 'stride'):

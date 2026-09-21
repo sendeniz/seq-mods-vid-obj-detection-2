@@ -1,0 +1,98 @@
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+anchors: 3
+backbone:
+- - -1
+  - 1
+  - Conv
+  - [24, 3, 2]
+- - -1
+  - 1
+  - Conv
+  - [40, 3, 2]
+- - -1
+  - 1
+  - ELAN1
+  - [40, 40, 24]
+- - -1
+  - 1
+  - AConv
+  - [72]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [72, 72, 40, 3]
+- - -1
+  - 1
+  - AConv
+  - [136]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [136, 136, 72, 3]
+- - -1
+  - 1
+  - AConv
+  - [272]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [272, 272, 136, 3]
+head:
+- - -1
+  - 1
+  - SPPELAN
+  - [272, 136]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 6]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [136, 136, 72, 3]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 4]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [72, 72, 40, 3]
+- - -1
+  - 1
+  - AConv
+  - [56]
+- - [-1, 12]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [136, 136, 72, 3]
+- - -1
+  - 1
+  - AConv
+  - [104]
+- - [-1, 9]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [272, 272, 136, 3]
+- - [15, 18, 21]
+  - 1
+  - DDetect
+  - [nc]

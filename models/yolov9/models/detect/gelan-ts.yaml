@@ -1,0 +1,59 @@
+# GELAN-TS: plain-CNN baseline, channel widths narrowed from gelan-s to
+# approximately match Mamba-YOLO-T's budget (5.80M params). P2/P3/P5 copied
+# directly from Mamba-YOLO-T's own real per-stage widths (their vendored yaml
+# + width=0.25 scale multiplier: P2=32, P3=64, P5=256); P4 widened from the
+# exact-match value (128) to 160 so this baseline's param count (5.68M)
+# sits at or slightly above the Hyena T-scale variant's (5.56M, same P4=128,
+# spends its extra params on the Hyena machinery instead) -- CNN baseline
+# should not have fewer params than the Hyena variant it's compared against,
+# so any Hyena win can't be attributed to a params advantage.
+#
+# RepNCSPELAN4 n=3 (depth) kept unchanged throughout, matching gelan-s
+# exactly on that axis -- this baseline is exactly as deep as gelan-s, only
+# narrower/reshaped in width.
+#
+# Verified: builds cleanly, 5,681,472 params, forward pass produces correct
+# per-scale shapes (P3 80x80, P4 40x40, P5 20x20) before this file was
+# committed.
+
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+
+anchors: 3
+
+backbone:
+  [
+   [-1, 1, Conv, [16, 3, 2]],                    # 0 stem (320x320, 16ch)
+   [-1, 1, Conv, [32, 3, 2]],                    # 1 P2 (160x160, 32ch)
+   [-1, 1, ELAN1, [32, 32, 16]],                 # 2
+   [-1, 1, AConv, [64]],                         # 3 P3 (80x80, 64ch)
+   [-1, 1, RepNCSPELAN4, [64, 64, 32, 3]],       # 4
+   [-1, 1, AConv, [160]],                        # 5 P4 (40x40, 160ch -- widened from 128)
+   [-1, 1, RepNCSPELAN4, [160, 160, 80, 3]],     # 6
+   [-1, 1, AConv, [256]],                        # 7 P5 (20x20, 256ch)
+   [-1, 1, RepNCSPELAN4, [256, 256, 128, 3]],    # 8
+  ]
+
+head:
+  [
+   [-1, 1, SPPELAN, [256, 128]],                 # 9
+
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],
+   [[-1, 6], 1, Concat, [1]],                    # 11 P5(256) + P4(160) = 416ch
+   [-1, 1, RepNCSPELAN4, [160, 160, 80, 3]],     # 12 FPN P4 (160ch, 40x40)
+
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],
+   [[-1, 4], 1, Concat, [1]],                    # 14 P4(160) + P3(64) = 224ch
+   [-1, 1, RepNCSPELAN4, [64, 64, 32, 3]],       # 15 FPN P3 (64ch, 80x80) -- P3 detection
+
+   [-1, 1, AConv, [48]],                         # 16
+   [[-1, 12], 1, Concat, [1]],                   # 17 P3(48) + FPN-P4(160) = 208ch
+   [-1, 1, RepNCSPELAN4, [160, 160, 80, 3]],     # 18 PAN P4 (160ch, 40x40) -- P4 detection
+
+   [-1, 1, AConv, [120]],                        # 19
+   [[-1, 9], 1, Concat, [1]],                    # 20 PAN-P4(120) + SPPELAN-P5(256) = 376ch
+   [-1, 1, RepNCSPELAN4, [256, 256, 128, 3]],    # 21 PAN P5 (256ch, 20x20) -- P5 detection
+
+   [[15, 18, 21], 1, DDetect, [nc]],             # 22
+  ]

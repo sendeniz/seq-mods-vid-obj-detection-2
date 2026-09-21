@@ -261,74 +261,79 @@ class S4ND(SequenceModule):
 
         assert state is None, f"state not currently supported in S4ND"
 
-        # ensure shape is B, C, L (L can be multi-axis)
-        if not self.transposed:
-            u = rearrange(u, "b ... h -> b h ...")
+        # TEST_FORCE_AMP: rather than patching individual precision-sensitive ops one
+        # at a time (kernel dtype, cauchy, vandermonde all needed it), force the whole
+        # SSM kernel computation + FFT conv to run in full precision regardless of any
+        # outer autocast context -- this is numerically fragile end to end (complex
+        # poles, exponentials over long ranges, FFTs), matching the original
+        # `amp = False` safety default this was disabled for in the first place.
+        # to revert: remove this `with` line and de-indent the block back to 8 spaces.
+        with torch.cuda.amp.autocast(enabled=False):
+            u = u.float()
 
-        L_input = u.shape[2:]
+            # ensure shape is B, C, L (L can be multi-axis)
+            if not self.transposed:
+                u = rearrange(u, "b ... h -> b h ...")
 
-        L_kernel = [
-            l_i if l_k is None else min(l_i, round(l_k / rate)) for l_i, l_k in zip(L_input, self.l_max)
-        ]
+            L_input = u.shape[2:]
 
-        # Compute SS Kernel
-        # 1 kernel for each axis in L
-        k = [kernel(L=l, rate=rate)[0] for kernel, l in zip(self.kernel, L_kernel)]
-
-        # Refine (UR-LSTM-style gated combination): per-axis, per-position the
-        # network interpolates between the SSM kernel and a free vector r via
-        # a learned gate alpha = sigmoid(g). See __init__ for full rationale.
-        # Replaces the previous purely-additive refine.
-        if self.r is not None:
-            k_refined = []
-            for ki, ri, gi in zip(k, self.r, self.g):
-                L_k = ki.shape[-1]
-                alpha = torch.sigmoid(gi[:, :, :L_k])
-                k_refined.append(alpha * ki + (1.0 - alpha) * ri[:, :, :L_k])
-            k = k_refined
-
-        if self.bidirectional: # halves channels
-            k = [torch.chunk(_k, 2, dim=-3) for _k in k] # (C H L)
-            k = [
-                F.pad(k0, (0, l)) + F.pad(k1.flip(-1), (l, 0))
-                # for l, (k0, k1) in zip(L_kernel, k) # TODO bug??
-                for l, (k0, k1) in zip(L_input, k)
+            L_kernel = [
+                l_i if l_k is None else min(l_i, round(l_k / rate)) for l_i, l_k in zip(L_input, self.l_max)
             ]
 
-        # fft can only handle float32
-        if u.dtype == torch.float16:
-            half_precision = True
-            # cast to fp32
-            k.dtype = torch.float32
+            # Compute SS Kernel
+            # 1 kernel for each axis in L
+            k = [kernel(L=l, rate=rate)[0] for kernel, l in zip(self.kernel, L_kernel)]
+            k = [ki.float() for ki in k]
 
-        L_padded = [l_input + l_kernel for l_input, l_kernel in zip(L_input, L_kernel)]
-        u_f = torch.fft.rfftn(u, s=tuple([l for l in L_padded])) # (B H L)
-        k_f = [torch.fft.fft(_k, n=l) for _k, l in zip(k[:-1], L_padded[:-1])] + [torch.fft.rfft(k[-1], n=L_padded[-1])] # (C H L)
+            # Refine (UR-LSTM-style gated combination): per-axis, per-position the
+            # network interpolates between the SSM kernel and a free vector r via
+            # a learned gate alpha = sigmoid(g). See __init__ for full rationale.
+            # Replaces the previous purely-additive refine.
+            if self.r is not None:
+                k_refined = []
+                for ki, ri, gi in zip(k, self.r, self.g):
+                    L_k = ki.shape[-1]
+                    alpha = torch.sigmoid(gi[:, :, :L_k])
+                    k_refined.append(alpha * ki + (1.0 - alpha) * ri[:, :, :L_k])
+                k = k_refined
 
-        # Take outer products
+            if self.bidirectional: # halves channels
+                k = [torch.chunk(_k, 2, dim=-3) for _k in k] # (C H L)
+                k = [
+                    F.pad(k0, (0, l)) + F.pad(k1.flip(-1), (l, 0))
+                    # for l, (k0, k1) in zip(L_kernel, k) # TODO bug??
+                    for l, (k0, k1) in zip(L_input, k)
+                ]
 
-        if self.contract_version == 0: # TODO set this automatically if l_max is provided
-            k_f = contract('... c h m, ... c h n -> ... c h m n', k_f[0], k_f[1]) # (H L1 L2) # 2D case of next line
-            # k_f = self.nd_outer(*k_f)
-            # sum over tensor rank
-            k_f = reduce(k_f, '(r c) h ... -> c h ...', 'sum', r=self.trank) / self.trank # reduce_mean not available for complex... # TODO does it matter if (r c) or (c r)?
-            y_f = contract('bh...,ch...->bch...', u_f, k_f) # k_f.unsqueeze(-4) * u_f.unsqueeze(-3) # (B C H L)
+            L_padded = [l_input + l_kernel for l_input, l_kernel in zip(L_input, L_kernel)]
+            u_f = torch.fft.rfftn(u, s=tuple([l for l in L_padded])) # (B H L)
+            k_f = [torch.fft.fft(_k, n=l) for _k, l in zip(k[:-1], L_padded[:-1])] + [torch.fft.rfft(k[-1], n=L_padded[-1])] # (C H L)
 
-        else:
-            contract_str_l = [f'{chr(i+100)}' for i in range(len(L_input))]
-            contract_str = 'b ... ' + ' '.join(contract_str_l) + ', ' \
-                + ', '.join(['... ' + l for l in contract_str_l]) \
-                + ' -> b ... ' \
-                + ' '.join(contract_str_l)
-            y_f = contract(contract_str, u_f, *k_f)
-            k_f = reduce(y_f, 'b (r c) h ... -> b c h ...', 'sum', r=self.trank) / self.trank # reduce_mean not available for complex... # TODO does it matter if (r c) or (c r)?
+            # Take outer products
 
-        # Contract over channels if not depthwise separable
-        if self.out_channels is not None:
-            y_f = reduce(y_f, 'b (i c) h ... -> b c i ...', 'sum', i=self.out_channels) # TODO normalization might not be right
+            if self.contract_version == 0: # TODO set this automatically if l_max is provided
+                k_f = contract('... c h m, ... c h n -> ... c h m n', k_f[0], k_f[1]) # (H L1 L2) # 2D case of next line
+                # k_f = self.nd_outer(*k_f)
+                # sum over tensor rank
+                k_f = reduce(k_f, '(r c) h ... -> c h ...', 'sum', r=self.trank) / self.trank # reduce_mean not available for complex... # TODO does it matter if (r c) or (c r)?
+                y_f = contract('bh...,ch...->bch...', u_f, k_f) # k_f.unsqueeze(-4) * u_f.unsqueeze(-3) # (B C H L)
+
+            else:
+                contract_str_l = [f'{chr(i+100)}' for i in range(len(L_input))]
+                contract_str = 'b ... ' + ' '.join(contract_str_l) + ', ' \
+                    + ', '.join(['... ' + l for l in contract_str_l]) \
+                    + ' -> b ... ' \
+                    + ' '.join(contract_str_l)
+                y_f = contract(contract_str, u_f, *k_f)
+                k_f = reduce(y_f, 'b (r c) h ... -> b c h ...', 'sum', r=self.trank) / self.trank # reduce_mean not available for complex... # TODO does it matter if (r c) or (c r)?
+
+            # Contract over channels if not depthwise separable
+            if self.out_channels is not None:
+                y_f = reduce(y_f, 'b (i c) h ... -> b c i ...', 'sum', i=self.out_channels) # TODO normalization might not be right
 
 
-        y = torch.fft.irfftn(y_f, s=tuple([l for l in L_padded]))
+            y = torch.fft.irfftn(y_f, s=tuple([l for l in L_padded]))
 
 
         # need to cast back to half if used

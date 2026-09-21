@@ -1,0 +1,75 @@
+# YOLOv9 GELAN-S with Hyena EVERYWHERE (backbone HyenaBlocks + neck
+# HyenaRepNCSPELAN4), identical to gelan-s-hyena-full-simple.yaml except
+# bi_fusion: 'add' -> 'concat' on EVERY Hyena component (4 backbone
+# HyenaBlocks + 4 neck HyenaRepNCSPELAN4 instances). Everything else stays at
+# the simplest setting: no gate, no D-skip, kernel_layers=1, no fuse_gate, no
+# sequential ordering, isotropic decay, sine kernel activation.
+#
+# Motivation: bi_fusion='concat' was the single best-validated finding in the
+# whole pre-fix ablation history (concat+LayerNorm beat add decisively, used
+# in every "best" config since). It doesn't touch D/log_decay/freq at all --
+# fuse_bi/fuse_norm are a plain Conv2d+LayerNorm, always trainable regardless
+# of the smart_optimizer bug -- so this is a re-confirmation of an
+# already-well-evidenced feature, not a new, untested hypothesis. First
+# re-addition in the "build back up from the simple baseline" sequence,
+# before the newer, more speculative ideas (kernel_activation, deeper
+# kernel_layers).
+#
+# Verified: builds cleanly and runs a forward pass with correct per-scale
+# shapes (P3 80x80, P4 40x40, P5 20x20) before this file was committed.
+
+# parameters
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+
+# anchors
+anchors: 3
+
+backbone:
+  [
+   # stem: one strided conv to 320x320
+   [-1, 1, Conv, [32, 3, 2]],                                                               # 0 (320x320, 32ch)
+
+   # P2: 160x160, 64ch
+   [-1, 1, Conv, [64, 3, 2]],                                                               # 1 (160x160, 64ch)
+   [-1, 1, HyenaBlock, [160, 16, 1, 1, True, 1, False, False, 'concat', False, False, True, 1, 2]], # 2 P2 (64ch, 160x160)
+
+   # P3: 80x80, 128ch
+   [-1, 1, AConv, [128]],                                                                       # 3 (80x80, 128ch)
+   [-1, 1, HyenaBlock, [80, 16, 1, 1, True, 1, False, False, 'concat', False, False, True, 1, 2]],  # 4 P3 (128ch, 80x80)
+
+   # P4: 40x40, 192ch
+   [-1, 1, AConv, [192]],                                                                       # 5 (40x40, 192ch)
+   [-1, 1, HyenaBlock, [40, 16, 1, 1, True, 1, False, False, 'concat', False, False, True, 1, 2]],  # 6 P4 (192ch, 40x40)
+
+   # P5: 20x20, 256ch
+   [-1, 1, AConv, [256]],                                                                       # 7 (20x20, 256ch)
+   [-1, 1, HyenaBlock, [20, 16, 1, 1, True, 1, False, False, 'concat', False, False, True, 1, 2]],  # 8 P5 (256ch, 20x20)
+
+   # SPPELAN for multi-scale pooling at P5 -- same as GELAN-S
+   [-1, 1, SPPELAN, [256, 128]],                                                            # 9 (256ch, 20x20)
+  ]
+
+head:
+  [
+   # FPN top-down: HyenaRepNCSPELAN4, simplest settings + concat bi_fusion
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],               # 10
+   [[-1, 6], 1, Concat, [1]],                                # 11  P5(256) + P4(192) = 448ch
+   [-1, 1, HyenaRepNCSPELAN4, [192, 192, 96, 3, 40, 16, 1, 1, True, 1, False, False, 'concat', False, False, 1, 2, False, 16, False]],  # 12 FPN P4 (192ch, 40x40)
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],               # 13
+   [[-1, 4], 1, Concat, [1]],                                # 14  P4(192) + P3(128) = 320ch
+   [-1, 1, HyenaRepNCSPELAN4, [128, 128, 64, 3, 80, 16, 1, 1, True, 1, False, False, 'concat', False, False, 1, 2, False, 16, False]],  # 15 FPN P3 (128ch, 80x80) -- P3 detection
+
+   # PAN bottom-up: HyenaRepNCSPELAN4, simplest settings + concat bi_fusion
+   [-1, 1, AConv, [96]],                                     # 16
+   [[-1, 12], 1, Concat, [1]],                               # 17  P3(96) + FPN-P4(192) = 288ch
+   [-1, 1, HyenaRepNCSPELAN4, [192, 192, 96, 3, 40, 16, 1, 1, True, 1, False, False, 'concat', False, False, 1, 2, False, 16, False]],  # 18 PAN P4 (192ch, 40x40) -- P4 detection
+
+   [-1, 1, AConv, [128]],                                    # 19
+   [[-1, 9], 1, Concat, [1]],                                # 20  PAN-P4(128) + SPPELAN-P5(256) = 384ch
+   [-1, 1, HyenaRepNCSPELAN4, [256, 256, 128, 3, 20, 16, 1, 1, True, 1, False, False, 'concat', False, False, 1, 2, False, 16, False]], # 21 PAN P5 (256ch, 20x20) -- P5 detection
+
+   # detect
+   [[15, 18, 21], 1, DDetect, [nc]],                         # 22
+  ]

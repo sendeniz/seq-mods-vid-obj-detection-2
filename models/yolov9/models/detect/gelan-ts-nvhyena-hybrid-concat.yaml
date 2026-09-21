@@ -1,0 +1,103 @@
+# nvSubquadratic (Wessels et al., arXiv 2607.19378) HyenaND operator in the same dual-path slot as
+# gelan-ts-hyena-hybrid-concat.yaml / gelan-ts-hyenandop-hybrid-concat.yaml: identical topology, widths
+# (Mamba-YOLO-T: P2=32/P3=64/P4=128/P5=256), CNN cascades, fuse gate and concat aggregation; only the
+# Hyena block is replaced by NVHyenaBlock (their operator with its learnable Gaussian window, static variant, deployed
+# as their ViT-5 block does).
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+anchors: 3
+backbone:
+- - -1
+  - 1
+  - Conv
+  - [16, 3, 2]
+- - -1
+  - 1
+  - Conv
+  - [32, 3, 2]
+- - -1
+  - 1
+  - NVHyenaELAN1
+  - [32, 32, 16, 160, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [64]
+- - -1
+  - 1
+  - NVHyenaRepNCSPELAN4
+  - [64, 64, 32, 3, 80, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [128]
+- - -1
+  - 1
+  - NVHyenaRepNCSPELAN4
+  - [128, 128, 64, 3, 40, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [256]
+- - -1
+  - 1
+  - NVHyenaRepNCSPELAN4
+  - [256, 256, 128, 3, 20, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - SPPELAN
+  - [256, 128]
+head:
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 6]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - NVHyenaRepNCSPELAN4
+  - [128, 128, 64, 3, 40, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 4]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - NVHyenaRepNCSPELAN4
+  - [64, 64, 32, 3, 80, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [48]
+- - [-1, 12]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - NVHyenaRepNCSPELAN4
+  - [128, 128, 64, 3, 40, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [96]
+- - [-1, 9]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - NVHyenaRepNCSPELAN4
+  - [256, 256, 128, 3, 20, 4.0, false, true, 16, concat]
+- - [15, 18, 21]
+  - 1
+  - DDetect
+  - [nc]

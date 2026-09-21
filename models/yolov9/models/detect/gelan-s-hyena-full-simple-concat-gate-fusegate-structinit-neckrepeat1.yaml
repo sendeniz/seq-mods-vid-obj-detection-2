@@ -1,0 +1,74 @@
+# Identical to gelan-s-hyena-full-simple-concat-gate-fusegate-structinit.yaml
+# (current best, 0.3522 mAP@0.5:0.95 avg over 2 seeds) except c5 (RepNCSP
+# internal bottleneck repeat count, inside cv2/cv3 of all 4 head
+# HyenaRepNCSPELAN4 blocks) changed from 3 to 1.
+#
+# Motivation: cv2+cv3 (the CSP branches) are 56.8% of a head block's params
+# -- more than twice the size of the actual Hyena branch (cv_hyena) -- yet
+# c5=3 was inherited untouched from vanilla RepNCSPELAN4 throughout the
+# entire architecture search; never itself ablated. This tests whether that
+# depth is doing anything for us, isolated as a single-variable change
+# against the existing structinit baseline, same 100ep/coco_small protocol.
+#
+# Backbone unchanged (still 32/64/128/192/256 channel widths, identical to
+# gelan-s-hyena-full-simple-concat-gate-fusegate-structinit.yaml). Only the
+# 4 head HyenaRepNCSPELAN4 blocks' c5 argument changed, 3 -> 1.
+#
+# Params: 7,314,200 (vs 8,058,136 for c5=3) -- confirmed by building the
+# model directly, not estimated.
+
+# parameters
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+
+# anchors
+anchors: 3
+
+backbone:
+  [
+   # stem: one strided conv to 320x320
+   [-1, 1, Conv, [32, 3, 2]],                                                               # 0 (320x320, 32ch)
+
+   # P2: 160x160, 64ch
+   [-1, 1, Conv, [64, 3, 2]],                                                               # 1 (160x160, 64ch)
+   [-1, 1, HyenaBlock, [160, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'sine', 'log_spaced', 'log_spaced']], # 2 P2 (64ch, 160x160)
+
+   # P3: 80x80, 128ch
+   [-1, 1, AConv, [128]],                                                                       # 3 (80x80, 128ch)
+   [-1, 1, HyenaBlock, [80, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'sine', 'log_spaced', 'log_spaced']],  # 4 P3 (128ch, 80x80)
+
+   # P4: 40x40, 192ch
+   [-1, 1, AConv, [192]],                                                                       # 5 (40x40, 192ch)
+   [-1, 1, HyenaBlock, [40, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'sine', 'log_spaced', 'log_spaced']],  # 6 P4 (192ch, 40x40)
+
+   # P5: 20x20, 256ch
+   [-1, 1, AConv, [256]],                                                                       # 7 (20x20, 256ch)
+   [-1, 1, HyenaBlock, [20, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'sine', 'log_spaced', 'log_spaced']],  # 8 P5 (256ch, 20x20)
+
+   # SPPELAN for multi-scale pooling at P5 -- same as GELAN-S
+   [-1, 1, SPPELAN, [256, 128]],                                                            # 9 (256ch, 20x20)
+  ]
+
+head:
+  [
+   # FPN top-down: HyenaRepNCSPELAN4, simple+concat+gate+fusegate+structinit, c5=1
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],               # 10
+   [[-1, 6], 1, Concat, [1]],                                # 11  P5(256) + P4(192) = 448ch
+   [-1, 1, HyenaRepNCSPELAN4, [192, 192, 96, 1, 40, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'sine', 'log_spaced', 'log_spaced']],  # 12 FPN P4 (192ch, 40x40)
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],               # 13
+   [[-1, 4], 1, Concat, [1]],                                # 14  P4(192) + P3(128) = 320ch
+   [-1, 1, HyenaRepNCSPELAN4, [128, 128, 64, 1, 80, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'sine', 'log_spaced', 'log_spaced']],  # 15 FPN P3 (128ch, 80x80) -- P3 detection
+
+   # PAN bottom-up: HyenaRepNCSPELAN4, simple+concat+gate+fusegate+structinit, c5=1
+   [-1, 1, AConv, [96]],                                     # 16
+   [[-1, 12], 1, Concat, [1]],                               # 17  P3(96) + FPN-P4(192) = 288ch
+   [-1, 1, HyenaRepNCSPELAN4, [192, 192, 96, 1, 40, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'sine', 'log_spaced', 'log_spaced']],  # 18 PAN P4 (192ch, 40x40) -- P4 detection
+
+   [-1, 1, AConv, [128]],                                    # 19
+   [[-1, 9], 1, Concat, [1]],                                # 20  PAN-P4(128) + SPPELAN-P5(256) = 384ch
+   [-1, 1, HyenaRepNCSPELAN4, [256, 256, 128, 1, 20, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'sine', 'log_spaced', 'log_spaced']], # 21 PAN P5 (256ch, 20x20) -- P5 detection
+
+   # detect
+   [[15, 18, 21], 1, DDetect, [nc]],                         # 22
+  ]

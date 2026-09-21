@@ -1,0 +1,22 @@
+=== Mon Sep 21 03:31:14 CEST 2026 on g016.curta.zedat.fu-berlin.de
+GPU 0: NVIDIA H100 80GB HBM3 (UUID: GPU-50faadff-9d89-153b-1e01-1943a849d421)
+--- BATCH 32 (synthetic)
+--- mode fp32 (autocast fp16: False)
+RESULT mode=fp32 steps=200/200 bad_loss=0 bad_grad=0 params_finite=True final_loss=164.560 it_per_s=4.41 peak_mem_GB=20.1 status=OK
+--- mode amp_unpatched (autocast fp16: True)
+RESULT mode=amp_unpatched steps=200/200 bad_loss=0 bad_grad=12 params_finite=True final_loss=189.773 it_per_s=5.00 peak_mem_GB=12.6 status=OK
+--- BATCH 64 (synthetic)
+--- mode fp32 (autocast fp16: False)
+RESULT mode=fp32 steps=200/200 bad_loss=0 bad_grad=0 params_finite=True final_loss=120.137 it_per_s=2.35 peak_mem_GB=39.8 status=OK
+--- mode amp_unpatched (autocast fp16: True)
+RESULT mode=amp_unpatched steps=200/200 bad_loss=0 bad_grad=11 params_finite=True final_loss=121.271 it_per_s=2.70 peak_mem_GB=24.9 status=OK
+--- BATCH 96 (synthetic)
+--- mode fp32 (autocast fp16: False)
+RESULT mode=fp32 steps=200/200 bad_loss=0 bad_grad=0 params_finite=True final_loss=201.775 it_per_s=1.61 peak_mem_GB=59.7 status=OK
+--- mode amp_unpatched (autocast fp16: True)
+RESULT mode=amp_unpatched steps=200/200 bad_loss=0 bad_grad=12 params_finite=True final_loss=211.831 it_per_s=1.84 peak_mem_GB=37.2 status=OK
+--- BATCH 32 (synthetic)
+--- mode fp32 (autocast fp16: False)
+RESULT mode=fp32 steps=200/200 bad_loss=0 bad_grad=0 params_finite=True final_loss=137.808 it_per_s=4.41 peak_mem_GB=20.1 status=OK
+--- mode amp_unpatched (autocast fp16: True)
+RESULT mode=amp_unpatched steps=200/200 bad_loss=0 bad_grad=12 params_finite=True final_loss=189.773 it_per_s=4.97 peak_mem_GB=12.6 status=OK

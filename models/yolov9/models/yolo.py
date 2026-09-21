@@ -21,7 +21,7 @@ from utils.torch_utils import (fuse_conv_and_bn, initialize_weights, model_info,
 from utils.tal.anchor_generator import make_anchors, dist2bbox
 from models.s4nd_model import S4ND_v2, S4NDNeck, S4NDNeckConcat, S4NDNeckConcatPE, S4NDNeckConcatPERefine, S4NDNeckConcatPEDSS, S4NDNeckConcatCS
 from models.mamband_model import MambaND_v2, MambaNDNeck, MambaNDNeckConcat, MambaNDNeckConcatPE
-from models.hyena_model import HyenaNeckConcatPE, HyenaBlock
+from models.hyena_model import HyenaNeckConcatPE, HyenaBlock, HyenaRepNCSPELAN4, HyenaELAN1, CNNRepNCSPELAN4, CNNELAN1, HyenaNeckBlock, HyenaNeckBlockV2, HyenaNDRepNCSPELAN4, HyenaNDELAN1, MambaSSMRepNCSPELAN4, MambaSSMELAN1, NVHyenaRepNCSPELAN4, NVHyenaELAN1
 import torch.nn.functional as F
 
 
@@ -1129,10 +1129,12 @@ def parse_model(d, ch):  # model_dict, input_channels(3)
 
         n = n_ = max(round(n * gd), 1) if n > 1 else n  # depth gain
         if m in {
-            Conv, AConv, ConvTranspose,
+            Conv, AConv, AConvDW, AConvIR, AConvG, VisionClueMerge, VisionClueMergeDW, ConvTranspose,
             Bottleneck, SPP, SPPF, DWConv, BottleneckCSP, nn.ConvTranspose2d, DWConvTranspose2d, SPPCSPC, ADown,
             ELAN1, RepNCSPELAN4, SPPELAN, MambaNDNeck, S4NDNeck,
-            MambaNDNeckConcat, MambaNDNeckConcatPE, S4NDNeckConcat, S4NDNeckConcatPE, S4NDNeckConcatPERefine, S4NDNeckConcatPEDSS, HyenaNeckConcatPE}:
+            MambaNDNeckConcat, MambaNDNeckConcatPE, S4NDNeckConcat, S4NDNeckConcatPE, S4NDNeckConcatPERefine, S4NDNeckConcatPEDSS, HyenaNeckConcatPE,
+            HyenaRepNCSPELAN4, HyenaELAN1, CNNRepNCSPELAN4, CNNELAN1, HyenaNeckBlock, HyenaNeckBlockV2,
+            HyenaNDRepNCSPELAN4, HyenaNDELAN1, MambaSSMRepNCSPELAN4, MambaSSMELAN1, NVHyenaRepNCSPELAN4, NVHyenaELAN1}:
             c1, c2 = ch[f], args[0]
             if c2 != no:  # if not output
                 c2 = make_divisible(c2 * gw, 8)
@@ -1141,7 +1143,9 @@ def parse_model(d, ch):  # model_dict, input_channels(3)
         elif m is HyenaBlock:
             # HyenaBlock is c1-in, c1-out (no c2) -- used for backbone stages
             # args: [img_size, filter_order, bands, kernel_layers, bidirectional, w,
-            #        use_pe, use_gate, bi_fusion, use_d_skip, learnable_pe, use_channel_mix_ffn]
+            #        use_pe, use_gate, bi_fusion, use_d_skip, learnable_pe, use_channel_mix_ffn,
+            #        kernel_order, gate_order, use_multi_head_filter, filter_head_dim, drop_raw_coords,
+            #        decay_type, use_residual_concat, kernel_activation]
             c1 = ch[f]
             c2 = c1   # output channels same as input
             args = [c1, *args]

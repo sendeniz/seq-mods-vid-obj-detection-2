@@ -1,0 +1,50 @@
+# GELAN-TS variant: stem AND P2 both widened to match gelan-s exactly
+# (stem 16->32, P2 32->64), everything else (P3/P4/P5, depth) unchanged
+# from gelan-ts.yaml. A step further than gelan-ts-stemwide.yaml (stem
+# only).
+#
+# Verified: builds cleanly, 5,737,488 params, forward pass produces correct
+# per-scale shapes (P3 80x80, P4 40x40, P5 20x20) before this file was
+# committed. Still under Mamba-YOLO-T's 5.80M budget (-1.1%).
+
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+
+anchors: 3
+
+backbone:
+  [
+   [-1, 1, Conv, [32, 3, 2]],                    # 0 stem (320x320, 32ch -- widened from 16)
+   [-1, 1, Conv, [64, 3, 2]],                    # 1 P2 (160x160, 64ch -- widened from 32)
+   [-1, 1, ELAN1, [64, 64, 32]],                 # 2 -- widened to match gelan-s exactly
+   [-1, 1, AConv, [64]],                         # 3 P3 (80x80, 64ch)
+   [-1, 1, RepNCSPELAN4, [64, 64, 32, 3]],       # 4
+   [-1, 1, AConv, [160]],                        # 5 P4 (40x40, 160ch)
+   [-1, 1, RepNCSPELAN4, [160, 160, 80, 3]],     # 6
+   [-1, 1, AConv, [256]],                        # 7 P5 (20x20, 256ch)
+   [-1, 1, RepNCSPELAN4, [256, 256, 128, 3]],    # 8
+  ]
+
+head:
+  [
+   [-1, 1, SPPELAN, [256, 128]],                 # 9
+
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],
+   [[-1, 6], 1, Concat, [1]],                    # 11 P5(256) + P4(160) = 416ch
+   [-1, 1, RepNCSPELAN4, [160, 160, 80, 3]],     # 12 FPN P4 (160ch, 40x40)
+
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],
+   [[-1, 4], 1, Concat, [1]],                    # 14 P4(160) + P3(64) = 224ch
+   [-1, 1, RepNCSPELAN4, [64, 64, 32, 3]],       # 15 FPN P3 (64ch, 80x80) -- P3 detection
+
+   [-1, 1, AConv, [48]],                         # 16
+   [[-1, 12], 1, Concat, [1]],                   # 17 P3(48) + FPN-P4(160) = 208ch
+   [-1, 1, RepNCSPELAN4, [160, 160, 80, 3]],     # 18 PAN P4 (160ch, 40x40) -- P4 detection
+
+   [-1, 1, AConv, [120]],                        # 19
+   [[-1, 9], 1, Concat, [1]],                    # 20 PAN-P4(120) + SPPELAN-P5(256) = 376ch
+   [-1, 1, RepNCSPELAN4, [256, 256, 128, 3]],    # 21 PAN P5 (256ch, 20x20) -- P5 detection
+
+   [[15, 18, 21], 1, DDetect, [nc]],             # 22
+  ]

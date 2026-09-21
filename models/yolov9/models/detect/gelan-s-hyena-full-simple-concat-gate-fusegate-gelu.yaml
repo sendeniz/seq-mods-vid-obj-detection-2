@@ -1,0 +1,79 @@
+# YOLOv9 GELAN-S, identical to gelan-s-hyena-full-simple-concat-gate-fusegate.yaml
+# except kernel_activation: 'sine' -> 'gelu' on all 4 backbone HyenaBlocks and
+# all 4 neck HyenaRepNCSPELAN4 cv_hyena instances.
+#
+# With kernel_activation='gelu', the kernel-generating FFN drops the
+# SIREN-style learnable-frequency sine nonlinearity (SineActivation.freq) for
+# a standard GELU, relying on the Fourier-feature positional encoding (z's
+# cos/sin bands) to supply high-frequency content instead -- same idea as
+# Tancik et al. 2020 ("Fourier Features Let Networks Learn High-Frequency
+# Functions in Low-Dimensional Domains"). Motivated by SIREN's own
+# well-documented sensitivity to its frequency parameter's scale/init, which
+# we found empirically too (freq's gradients were an order of magnitude
+# larger than typical conv weights, plausibly contributing to the optfix
+# regression under the current untuned LR). GELU has no such frequency
+# parameter, sidestepping that sensitivity entirely rather than needing to
+# tune around it.
+#
+# Built on top of the current best chain (simple+concat+gate+fusegate,
+# 0.34826 mAP@0.5:0.95, 1 seed) -- default seed (0), not yet a second seed of
+# this specific variant, since it's a new hypothesis, not a re-confirmation.
+#
+# Verified: builds cleanly and runs a forward pass with correct per-scale
+# shapes (P3 80x80, P4 40x40, P5 20x20) before this file was committed.
+
+# parameters
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+
+# anchors
+anchors: 3
+
+backbone:
+  [
+   # stem: one strided conv to 320x320
+   [-1, 1, Conv, [32, 3, 2]],                                                               # 0 (320x320, 32ch)
+
+   # P2: 160x160, 64ch
+   [-1, 1, Conv, [64, 3, 2]],                                                               # 1 (160x160, 64ch)
+   [-1, 1, HyenaBlock, [160, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'gelu']], # 2 P2 (64ch, 160x160)
+
+   # P3: 80x80, 128ch
+   [-1, 1, AConv, [128]],                                                                       # 3 (80x80, 128ch)
+   [-1, 1, HyenaBlock, [80, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'gelu']],  # 4 P3 (128ch, 80x80)
+
+   # P4: 40x40, 192ch
+   [-1, 1, AConv, [192]],                                                                       # 5 (40x40, 192ch)
+   [-1, 1, HyenaBlock, [40, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'gelu']],  # 6 P4 (192ch, 40x40)
+
+   # P5: 20x20, 256ch
+   [-1, 1, AConv, [256]],                                                                       # 7 (20x20, 256ch)
+   [-1, 1, HyenaBlock, [20, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'gelu']],  # 8 P5 (256ch, 20x20)
+
+   # SPPELAN for multi-scale pooling at P5 -- same as GELAN-S
+   [-1, 1, SPPELAN, [256, 128]],                                                            # 9 (256ch, 20x20)
+  ]
+
+head:
+  [
+   # FPN top-down: HyenaRepNCSPELAN4, simple+concat+gate+fusegate+gelu
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],               # 10
+   [[-1, 6], 1, Concat, [1]],                                # 11  P5(256) + P4(192) = 448ch
+   [-1, 1, HyenaRepNCSPELAN4, [192, 192, 96, 3, 40, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'gelu']],  # 12 FPN P4 (192ch, 40x40)
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],               # 13
+   [[-1, 4], 1, Concat, [1]],                                # 14  P4(192) + P3(128) = 320ch
+   [-1, 1, HyenaRepNCSPELAN4, [128, 128, 64, 3, 80, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'gelu']],  # 15 FPN P3 (128ch, 80x80) -- P3 detection
+
+   # PAN bottom-up: HyenaRepNCSPELAN4, simple+concat+gate+fusegate+gelu
+   [-1, 1, AConv, [96]],                                     # 16
+   [[-1, 12], 1, Concat, [1]],                               # 17  P3(96) + FPN-P4(192) = 288ch
+   [-1, 1, HyenaRepNCSPELAN4, [192, 192, 96, 3, 40, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'gelu']],  # 18 PAN P4 (192ch, 40x40) -- P4 detection
+
+   [-1, 1, AConv, [128]],                                    # 19
+   [[-1, 9], 1, Concat, [1]],                                # 20  PAN-P4(128) + SPPELAN-P5(256) = 384ch
+   [-1, 1, HyenaRepNCSPELAN4, [256, 256, 128, 3, 20, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'gelu']], # 21 PAN P5 (256ch, 20x20) -- P5 detection
+
+   # detect
+   [[15, 18, 21], 1, DDetect, [nc]],                         # 22
+  ]

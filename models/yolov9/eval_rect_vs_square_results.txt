@@ -1,0 +1,4 @@
+RESULT gelan-ts-hyenandop-seq-2dfilter-hybrid-concat-300ep-cocofull epoch=206 rect mAP50-95=0.3606 mAP50=0.5020
+RESULT gelan-ts-hyenandop-seq-2dfilter-hybrid-concat-300ep-cocofull epoch=206 square mAP50-95=0.3810 mAP50=0.5272
+RESULT gelan-ts-baseline-300ep-cocofull epoch=299 rect mAP50-95=0.4048 mAP50=0.5560
+RESULT gelan-ts-baseline-300ep-cocofull epoch=299 square mAP50-95=0.4026 mAP50=0.5539

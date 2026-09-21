@@ -311,9 +311,31 @@ def copy_attr(a, b, include=(), exclude=()):
             setattr(a, k, v)
 
 
-def smart_optimizer(model, name='Adam', lr=0.001, momentum=0.9, decay=1e-5):
+def smart_optimizer(model, name='Adam', lr=0.001, momentum=0.9, decay=1e-5, freeze_hyena_decay_freq=False,
+                     hyena_decay_freq_lr_mult=None, zero_wd_hyena_kernel_ffn=False,
+                     full_wd_hyena_decay_freq=False, hyena_block_lr_mult=None):
     # YOLOv5 3-param group optimizer: 0) weights with decay, 1) weights no decay, 2) biases no decay
     g = [], [], []  # optimizer parameter groups
+
+    if freeze_hyena_decay_freq:
+        # Opt-in only (default False, unused by existing call sites -- does not
+        # change behavior for structinit or any other existing training run).
+        # Matches original Hyena/HyenaND's own default (modulation_lr=0.0): the
+        # decay-rate and kernel-activation-frequency parameters are frozen at
+        # their (structinit-calibrated) init value, never updated by the
+        # optimizer -- unlike our current default, which trains them at the
+        # same LR as everything else. requires_grad_(False) so autograd skips
+        # them entirely; the leftover-catchall loop below naturally excludes
+        # them since it only picks up params with requires_grad=True.
+        frozen_names = ('log_decay', 'log_decay_i', 'log_decay_j',
+                         'log_decay_short', 'log_decay_long', 'freq')
+        n_frozen = 0
+        for pname, p in model.named_parameters():
+            if pname.rsplit('.', 1)[-1] in frozen_names:
+                p.requires_grad_(False)
+                n_frozen += 1
+        LOGGER.info(f"{colorstr('optimizer:')} froze {n_frozen} Hyena decay/freq parameter tensors "
+                    f"(log_decay*/freq), matching Hyena/HyenaND's own default")
     bn = tuple(v for k, v in nn.__dict__.items() if 'Norm' in k)  # normalization layers, i.e. BatchNorm2d()
     #for v in model.modules():
     #    for p_name, p in v.named_parameters(recurse=0):
@@ -417,11 +439,118 @@ def smart_optimizer(model, name='Adam', lr=0.001, momentum=0.9, decay=1e-5):
                 for iv in v.im7:
                     g[1].append(iv.implicit)
         if hasattr(v, 'ia7'):
-            if hasattr(v.ia7, 'implicit'):           
+            if hasattr(v.ia7, 'implicit'):
                 g[1].append(v.ia7.implicit)
             else:
                 for iv in v.ia7:
                     g[1].append(iv.implicit)
+
+    # the code above only grabs params named .weight/.bias, so custom params like
+    # HyenaBlock's D/log_decay never get added and never get trained. add anything
+    # left over here so it actually gets optimized (no weight decay, like g[1]).
+    assigned = {id(p) for grp in g for p in grp}
+    for pname, p in model.named_parameters():
+        if p.requires_grad and id(p) not in assigned:
+            g[1].append(p)
+            assigned.add(id(p))
+
+    g_hyena_lr = []
+    if hyena_decay_freq_lr_mult is not None:
+        # Opt-in only (default None, unused by existing call sites -- does not
+        # change behavior for structinit or any other existing training run).
+        # S4D-style middle ground between the current default (log_decay/freq
+        # trained at the full base LR) and freeze_hyena_decay_freq (lr=0):
+        # trains them, but at lr * hyena_decay_freq_lr_mult, still with zero
+        # weight decay. Pulls them OUT of g[1] (where the leftover-catchall
+        # above put them) into their own param group with a distinct lr.
+        decay_freq_names = ('log_decay', 'log_decay_i', 'log_decay_j',
+                             'log_decay_short', 'log_decay_long', 'freq')
+        target_ids = {id(p) for pname, p in model.named_parameters()
+                      if pname.rsplit('.', 1)[-1] in decay_freq_names and p.requires_grad}
+        g_hyena_lr = [p for p in g[1] if id(p) in target_ids]
+        g[1][:] = [p for p in g[1] if id(p) not in target_ids]  # in-place: g is a tuple of lists
+        LOGGER.info(f"{colorstr('optimizer:')} moved {len(g_hyena_lr)} Hyena decay/freq parameter tensors "
+                    f"to their own group at lr={lr * hyena_decay_freq_lr_mult:.6g} "
+                    f"({hyena_decay_freq_lr_mult}x base lr={lr}), weight_decay=0.0")
+
+    if zero_wd_hyena_kernel_ffn:
+        # Opt-in only (default False, unused by existing call sites -- does not
+        # change behavior for structinit or any other existing training run).
+        # Matches original Hyena's own HyenaFilter default (wd=0 for the whole
+        # implicit_filter, not just the decay/freq params -- those already get
+        # zero decay via the leftover-catchall above). Targets the kernel FFN's
+        # actual Linear weight matrices (hyena_filters_fwd/bwd.*.ffn.*.weight),
+        # currently in g[0] (full decay, same as ordinary conv weights) --
+        # moves them to zero decay. LR untouched (stays at the base rate),
+        # isolating weight decay as the only changed variable.
+        ffn_ids = {id(p) for pname, p in model.named_parameters()
+                   if 'ffn' in pname.split('.') and pname.endswith('.weight')
+                   and ('hyena_filters_fwd' in pname or 'hyena_filters_bwd' in pname)
+                   and p.requires_grad}
+        moved = [p for p in g[0] if id(p) in ffn_ids]
+        g[0][:] = [p for p in g[0] if id(p) not in ffn_ids]  # in-place: g is a tuple of lists
+        g[1].extend(moved)
+        LOGGER.info(f"{colorstr('optimizer:')} moved {len(moved)} Hyena kernel FFN weight tensors "
+                    f"to weight_decay=0.0 (lr unchanged), matching original Hyena's own default")
+
+    if full_wd_hyena_decay_freq:
+        # Opt-in only (default False, unused by existing call sites -- does not
+        # change behavior for structinit or any other existing training run).
+        # Tests whether log_decay/freq's zero-decay treatment (which they've
+        # had in every experiment so far, purely as a side effect of the
+        # leftover-catchall fix, never deliberately chosen) actually matters --
+        # moves them to the SAME full decay as ordinary weights instead. LR
+        # untouched (stays at the base rate, same as structinit's default).
+        # Safe to combine with hyena_decay_freq_lr_mult: pulls from BOTH g[1]
+        # (where they land by default) and g_hyena_lr (where the LR-mult path
+        # puts them), so this can't silently no-op if used together.
+        decay_freq_names = ('log_decay', 'log_decay_i', 'log_decay_j',
+                             'log_decay_short', 'log_decay_long', 'freq')
+        target_ids = {id(p) for pname, p in model.named_parameters()
+                      if pname.rsplit('.', 1)[-1] in decay_freq_names and p.requires_grad}
+        moved = [p for p in g[1] if id(p) in target_ids]
+        g[1][:] = [p for p in g[1] if id(p) not in target_ids]  # in-place: g is a tuple of lists
+        if g_hyena_lr:
+            moved += [p for p in g_hyena_lr if id(p) in target_ids]
+            g_hyena_lr[:] = [p for p in g_hyena_lr if id(p) not in target_ids]
+        g[0].extend(moved)
+        LOGGER.info(f"{colorstr('optimizer:')} moved {len(moved)} Hyena decay/freq parameter tensors "
+                    f"to weight_decay={decay} (lr unchanged), same treatment as ordinary weights")
+
+    g_hyena_block = []  # list of (param, weight_decay) pairs for the whole-block lr group(s)
+    if hyena_block_lr_mult is not None:
+        # Opt-in only (default None, unused by existing call sites -- does not
+        # change behavior for structinit or any other existing training run).
+        # Whole-HyenaBlock LR scaling: every parameter belonging to any
+        # HyenaBlock instance (backbone blocks AND HyenaRepNCSPELAN4's
+        # cv_hyena in the neck -- found generically via module type, not name
+        # matching, so it can't miss anything) trains at lr * hyena_block_lr_mult
+        # instead of the base lr. Since the scheduler multiplies each group's
+        # own initial_lr by the same relative per-epoch factor, this preserves
+        # the exact warmup/decay SHAPE, just scaled -- hyena_block_lr_mult=1.0
+        # should be numerically identical to the default (sanity-check case).
+        # Pulls from every bucket a Hyena param could currently be in (g[0]/
+        # g[1]/g[2]/g_hyena_lr), preserving whatever weight_decay treatment it
+        # already had -- only lr changes, not decay.
+        hyena_ids = set()
+        for v in model.modules():
+            if type(v).__name__ == 'HyenaBlock':
+                for p in v.parameters():
+                    hyena_ids.add(id(p))
+
+        def _pull(bucket, wd):
+            moved = [p for p in bucket if id(p) in hyena_ids]
+            bucket[:] = [p for p in bucket if id(p) not in hyena_ids]
+            return [(p, wd) for p in moved]
+
+        g_hyena_block += _pull(g[0], decay)
+        g_hyena_block += _pull(g[1], 0.0)
+        g_hyena_block += _pull(g[2], 0.0)
+        if g_hyena_lr:
+            g_hyena_block += _pull(g_hyena_lr, 0.0)
+        LOGGER.info(f"{colorstr('optimizer:')} moved {len(g_hyena_block)} total HyenaBlock parameter tensors "
+                    f"to lr={lr * hyena_block_lr_mult:.6g} ({hyena_block_lr_mult}x base lr={lr}), "
+                    f"weight_decay treatment per-parameter unchanged")
 
     if name == 'Adam':
         optimizer = torch.optim.Adam(g[2], lr=lr, betas=(momentum, 0.999))  # adjust beta1 to momentum
@@ -438,8 +567,18 @@ def smart_optimizer(model, name='Adam', lr=0.001, momentum=0.9, decay=1e-5):
 
     optimizer.add_param_group({'params': g[0], 'weight_decay': decay})  # add g0 with weight_decay
     optimizer.add_param_group({'params': g[1], 'weight_decay': 0.0})  # add g1 (BatchNorm2d weights)
+    if g_hyena_lr:
+        optimizer.add_param_group({'params': g_hyena_lr, 'lr': lr * hyena_decay_freq_lr_mult, 'weight_decay': 0.0})
+    if g_hyena_block:
+        by_wd = {}
+        for p, wd in g_hyena_block:
+            by_wd.setdefault(wd, []).append(p)
+        for wd, params in by_wd.items():
+            optimizer.add_param_group({'params': params, 'lr': lr * hyena_block_lr_mult, 'weight_decay': wd})
     LOGGER.info(f"{colorstr('optimizer:')} {type(optimizer).__name__}(lr={lr}) with parameter groups "
-                f"{len(g[1])} weight(decay=0.0), {len(g[0])} weight(decay={decay}), {len(g[2])} bias")
+                f"{len(g[1])} weight(decay=0.0), {len(g[0])} weight(decay={decay}), {len(g[2])} bias"
+                + (f", {len(g_hyena_lr)} hyena-decay/freq(lr={lr * hyena_decay_freq_lr_mult:.6g})" if g_hyena_lr else "")
+                + (f", {len(g_hyena_block)} hyena-block(lr={lr * hyena_block_lr_mult:.6g})" if g_hyena_block else ""))
     return optimizer
 
 
@@ -463,7 +602,7 @@ def smart_resume(ckpt, optimizer, ema=None, weights='yolov5s.pt', epochs=300, re
         optimizer.load_state_dict(ckpt['optimizer'])  # optimizer
         best_fitness = ckpt['best_fitness']
     if ema and ckpt.get('ema'):
-        ema.ema.load_state_dict(ckpt['ema'].float().state_dict())  # EMA
+        ema.ema.load_state_dict({k: v.float() for k, v in ckpt['ema'].items()})  # EMA (ckpt['ema'] is already a state_dict, see _safe_half_state_dict)
         ema.updates = ckpt['updates']
     if resume:
         assert start_epoch > 0, f'{weights} training to {epochs} epochs is finished, nothing to resume.\n' \

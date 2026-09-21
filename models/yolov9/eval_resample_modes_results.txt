@@ -1,0 +1,6 @@
+[rect_bilinear] resample mode "bilinear" set on 16 Hyena2DFilter modules
+RESULT gelan-ts-hyena-hybrid-concat-300ep-cocofull epoch=299 rect_bilinear mAP50-95=0.4144 mAP50=0.5682
+[rect_analytic] resample mode "analytic" set on 16 Hyena2DFilter modules
+RESULT gelan-ts-hyena-hybrid-concat-300ep-cocofull epoch=299 rect_analytic mAP50-95=0.4147 mAP50=0.5681
+[square] resample mode "bilinear" set on 16 Hyena2DFilter modules
+RESULT gelan-ts-hyena-hybrid-concat-300ep-cocofull epoch=299 square mAP50-95=0.4136 mAP50=0.5664

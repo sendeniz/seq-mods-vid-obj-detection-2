@@ -1,0 +1,79 @@
+# YOLOv9 GELAN-T, Hyena port of gelan-s-hyena-full-simple-concat-gate-fusegate-structinit.yaml
+# (current best config: simple+concat+gate+fusegate+structinit, 0.3522 mAP@0.5:0.95
+# avg over 2 seeds on gelan-s scale) down to gelan-t's channel widths.
+#
+# Motivation: gelan-s (7.23M params) sits ~25% above Mamba-YOLO-T (5.8M params,
+# 44.5 AP), while gelan-t (2.44M params, plain CNN) sits ~2.4x below it -- neither
+# is a close params match. This variant exists to check whether a properly
+# params-aligned comparison is feasible: same recipe, same hyperparameters,
+# gelan-t's own backbone/neck channel widths (16/32/64/96/128 vs gelan-s's
+# 32/64/128/192/256).
+#
+# Every ELAN1/RepNCSPELAN4 in the backbone -> HyenaBlock (channels auto-inferred
+# from the previous layer, so only the spatial-resolution arg matters -- and
+# that's scale-invariant at imgsz 640 regardless of channel width: P2=160,
+# P3=80, P4=40, P5=20, identical to the gelan-s version). Every RepNCSPELAN4 in
+# the head -> HyenaRepNCSPELAN4, channel triplet taken directly from gelan-t.yaml,
+# hyena hyperparameter tail copied verbatim from the gelan-s structinit config
+# (filter_order=16, gate/fusegate/concat fusion, decay_init/freq_init='log_spaced').
+#
+# Not yet trained -- architecture ported, not re-validated at this scale.
+# The best config on gelan-s is not guaranteed to be the best config on gelan-t;
+# treat this as the starting point for a fresh (much cheaper) mini architecture
+# search at this scale if the params-matched comparison looks worth pursuing.
+
+# parameters
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+
+# anchors
+anchors: 3
+
+backbone:
+  [
+   # stem: one strided conv to 320x320
+   [-1, 1, Conv, [16, 3, 2]],                                                               # 0 (320x320, 16ch)
+
+   # P2: 160x160, 32ch
+   [-1, 1, Conv, [32, 3, 2]],                                                               # 1 (160x160, 32ch)
+   [-1, 1, HyenaBlock, [160, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'sine', 'log_spaced', 'log_spaced']], # 2 P2 (32ch, 160x160)
+
+   # P3: 80x80, 64ch
+   [-1, 1, AConv, [64]],                                                                        # 3 (80x80, 64ch)
+   [-1, 1, HyenaBlock, [80, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'sine', 'log_spaced', 'log_spaced']],  # 4 P3 (64ch, 80x80)
+
+   # P4: 40x40, 96ch
+   [-1, 1, AConv, [96]],                                                                        # 5 (40x40, 96ch)
+   [-1, 1, HyenaBlock, [40, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'sine', 'log_spaced', 'log_spaced']],  # 6 P4 (96ch, 40x40)
+
+   # P5: 20x20, 128ch
+   [-1, 1, AConv, [128]],                                                                       # 7 (20x20, 128ch)
+   [-1, 1, HyenaBlock, [20, 16, 1, 1, True, 1, False, True, 'concat', False, False, True, 1, 2, False, 32, False, 'isotropic', False, 'sine', 'log_spaced', 'log_spaced']],  # 8 P5 (128ch, 20x20)
+
+   # SPPELAN for multi-scale pooling at P5 -- same as GELAN-T
+   [-1, 1, SPPELAN, [128, 64]],                                                             # 9 (128ch, 20x20)
+  ]
+
+head:
+  [
+   # FPN top-down: HyenaRepNCSPELAN4, simple+concat+gate+fusegate+structinit
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],               # 10
+   [[-1, 6], 1, Concat, [1]],                                # 11  P5(128) + P4(96) = 224ch
+   [-1, 1, HyenaRepNCSPELAN4, [96, 96, 48, 3, 40, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'sine', 'log_spaced', 'log_spaced']],  # 12 FPN P4 (96ch, 40x40)
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],               # 13
+   [[-1, 4], 1, Concat, [1]],                                # 14  P4(96) + P3(64) = 160ch
+   [-1, 1, HyenaRepNCSPELAN4, [64, 64, 32, 3, 80, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'sine', 'log_spaced', 'log_spaced']],  # 15 FPN P3 (64ch, 80x80) -- P3 detection
+
+   # PAN bottom-up: HyenaRepNCSPELAN4, simple+concat+gate+fusegate+structinit
+   [-1, 1, AConv, [48]],                                     # 16
+   [[-1, 12], 1, Concat, [1]],                               # 17  P3(48) + FPN-P4(96) = 144ch
+   [-1, 1, HyenaRepNCSPELAN4, [96, 96, 48, 3, 40, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'sine', 'log_spaced', 'log_spaced']],  # 18 PAN P4 (96ch, 40x40) -- P4 detection
+
+   [-1, 1, AConv, [64]],                                     # 19
+   [[-1, 9], 1, Concat, [1]],                                # 20  PAN-P4(64) + SPPELAN-P5(128) = 192ch
+   [-1, 1, HyenaRepNCSPELAN4, [128, 128, 64, 3, 20, 16, 1, 1, True, 1, False, True, 'concat', False, False, 1, 2, True, 16, False, 'isotropic', 'sine', 'log_spaced', 'log_spaced']], # 21 PAN P5 (128ch, 20x20) -- P5 detection
+
+   # detect
+   [[15, 18, 21], 1, DDetect, [nc]],                         # 22
+  ]

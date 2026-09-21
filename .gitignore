@@ -57,6 +57,14 @@ labels_correlogram.jpg
 opt.yaml
 hyp.yaml
 
+# Slurm job logs (slurm-<name>-<jobid>.out / .err)
+*.err
+*.out
+
+# wandb run folders (any depth) and debug logs
+wandb/
+tea_debug.log
+
 
 # CIFAR data ignored anywhere in repo at any depth
 cifar-10-batches-py/

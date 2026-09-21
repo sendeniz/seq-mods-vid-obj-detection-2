@@ -39,12 +39,19 @@ def log_vandermonde_naive(v, x, L, conj=True):
     x: (..., N)
     returns: (..., L) \sum v x^l
     """
-    vandermonde_matrix = torch.exp(x.unsqueeze(-1) * torch.arange(L).to(x)) # (... N L)
-    vandermonde_prod = contract('... n, ... n l -> ... l', v, vandermonde_matrix) # (... L)
-    if conj:
-        return 2*vandermonde_prod.real
-    else:
-        return vandermonde_prod
+    # TEST_FORCE_AMP: complex exponential over a range of L positions is exactly the
+    # classic overflow/underflow-prone computation log-vandermonde is meant to tame --
+    # still needs full complex64 precision to stay stable, force it regardless of any
+    # outer autocast context. To revert: remove the `with autocast(enabled=False)`
+    # block and the .cfloat() casts, restore the original unwrapped computation below.
+    with torch.cuda.amp.autocast(enabled=False):
+        v, x = v.cfloat(), x.cfloat()
+        vandermonde_matrix = torch.exp(x.unsqueeze(-1) * torch.arange(L).to(x)) # (... N L)
+        vandermonde_prod = contract('... n, ... n l -> ... l', v, vandermonde_matrix) # (... L)
+        if conj:
+            return 2*vandermonde_prod.real
+        else:
+            return vandermonde_prod
 
 def log_vandermonde_lazy(v, x, L, conj=True):
     if conj:
@@ -86,8 +93,13 @@ def log_vandermonde(v, x, L, conj=True):
         return _r2c(r)
 
 def log_vandermonde_transpose_naive(u, v, x, L):
-    vandermonde_matrix = torch.exp(x.unsqueeze(-1) * torch.arange(L).to(x)) # (... N L)
-    vandermonde_prod = contract('... l, ... n, ... n l -> ... n', u.to(x), v.to(x), vandermonde_matrix) # (... L)
+    # TEST_FORCE_AMP: same rationale as log_vandermonde_naive above -- force full
+    # complex64 for this exponential-over-range computation. To revert: remove the
+    # `with autocast(enabled=False)` block and the .cfloat() casts.
+    with torch.cuda.amp.autocast(enabled=False):
+        x = x.cfloat()
+        vandermonde_matrix = torch.exp(x.unsqueeze(-1) * torch.arange(L).to(x)) # (... N L)
+        vandermonde_prod = contract('... l, ... n, ... n l -> ... n', u.to(x), v.to(x), vandermonde_matrix) # (... L)
     return vandermonde_prod
 
 def log_vandermonde_transpose(u, v, x, L):

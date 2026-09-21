@@ -1,0 +1,12 @@
+=== Mon Sep 21 02:53:07 CEST 2026 on g016.curta.zedat.fu-berlin.de
+GPU 0: NVIDIA H100 80GB HBM3 (UUID: GPU-8d1ac971-d0f0-0106-3091-d90ffb2a8ce9)
+unit check: fftconv2d_fp32 is bit-identical to fftconv2d on float32 inputs
+--- mode fp32 (autocast fp16: False)
+RESULT mode=fp32 steps=1200/1200 bad_loss=0 bad_grad=0 params_finite=True final_loss=241.422 it_per_s=4.26 peak_mem_GB=23.8 status=OK
+--- mode amp_unpatched (autocast fp16: True)
+RESULT mode=amp_unpatched steps=0/1200 bad_loss=0 bad_grad=0 params_finite=True final_loss=nan it_per_s=nan peak_mem_GB=1.8 status=CRASH at step 0: RuntimeError: cuFFT only supports dimensions whose sizes are powers of two when computing in half precision, but got a signal size of[320, 320]
+--- mode amp_fft32 (autocast fp16: True)
+RESULT mode=amp_fft32 steps=1200/1200 bad_loss=0 bad_grad=11 params_finite=True final_loss=247.154 it_per_s=4.73 peak_mem_GB=16.5 status=OK
+--- mode amp_fft32_kernel32 (autocast fp16: True)
+RESULT mode=amp_fft32_kernel32 steps=1200/1200 bad_loss=0 bad_grad=11 params_finite=True final_loss=241.933 it_per_s=4.76 peak_mem_GB=15.6 status=OK
+--- SYNTHETIC PASS (GPU speed only, losses meaningless)

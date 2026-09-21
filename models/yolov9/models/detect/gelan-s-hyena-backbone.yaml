@@ -11,8 +11,30 @@
 #
 # HyenaBlock args: [img_size, filter_order, bands, kernel_layers, bidirectional,
 #                   w, use_pe, use_gate, bi_fusion, use_d_skip, learnable_pe,
-#                   use_channel_mix_ffn, kernel_order, gate_order]
+#                   use_channel_mix_ffn, kernel_order, gate_order, use_multi_head_filter,
+#                   filter_head_dim, drop_raw_coords, decay_type]
 #                   kernel_order/gate_order default to 1/2 so omitting them preserves current behavior
+#                   use_multi_head_filter/filter_head_dim default to False/32 -- omitting them
+#                   preserves current (single shared kernel FFN) behavior. When True, the kernel
+#                   FFN is split into d_model // filter_head_dim independent heads (same head_dim
+#                   convention as multi-head attention), each generating its own basis instead of
+#                   all channels sharing one.
+#                   drop_raw_coords defaults to False -- omitting it preserves current behavior
+#                   (raw grid_i/grid_j included in the positional encoding). When True, they're
+#                   dropped: measured correlation of -0.77 between grid_i and its own axis's
+#                   lowest-frequency sine term shows this is largely redundant (the FFN can
+#                   already reconstruct that signal from the otherwise-orthogonal harmonics).
+#                   decay_type defaults to 'isotropic' -- omitting it preserves current behavior
+#                   (single learnable decay rate per channel, radially symmetric). 'anisotropic'
+#                   uses two rates per channel (separate i/j axes) -- a strict generalization,
+#                   identical to isotropic when both rates end up equal. Motivated by images
+#                   having genuinely anisotropic statistics (aspect ratios, object orientation)
+#                   that a radially-symmetric decay envelope can't represent. 'multiscale' uses a
+#                   learned mixture of two exponentials at different rates per channel (still
+#                   radially symmetric -- about scale, not direction, orthogonal to anisotropic),
+#                   reduces to isotropic when the two rates end up equal. Motivated by a channel
+#                   wanting to represent both short- and long-range structure at once (e.g. small
+#                   vs. large instances of the same object class).
 
 # parameters
 nc: 80
@@ -29,18 +51,18 @@ backbone:
 
    # P2: 160x160, 64ch -- 1 HyenaBlock, matches Mamba-YOLO-T which also applies SSM at P2
    [-1, 1, Conv, [64, 3, 2]],                                                               # 1 (160x160, 64ch)
-   [-1, 1, HyenaBlock, [160, 16, 1, 1, True, 1, False, True, 'concat', True, False, True, 1, 2]], # 2 P2 (64ch, 160x160)
+   [-1, 1, HyenaBlock, [160, 16, 4, 3, True, 1, False, True, 'concat', True, False, True, 1, 2]], # 2 P2 (64ch, 160x160)
 
    # P3: 80x80, 128ch -- 1 HyenaBlock
    [-1, 1, AConv, [128]],                                                                       # 3 (80x80, 128ch)
-   [-1, 1, HyenaBlock, [80, 16, 1, 1, True, 1, False, True, 'concat', True, False, True, 1, 2]],  # 4 P3 (128ch, 80x80)
+   [-1, 1, HyenaBlock, [80, 16, 4, 3, True, 1, False, True, 'concat', True, False, True, 1, 2]],  # 4 P3 (128ch, 80x80)
 
    # P4: 40x40, 192ch -- 2 HyenaBlocks
    [-1, 1, AConv, [192]],                                                                       # 5 (40x40, 192ch)
-   [-1, 1, HyenaBlock, [40, 16, 1, 1, True, 1, False, True, 'concat', True, False, True, 1, 2]],  # 6 P4 (192ch, 40x40)
+   [-1, 1, HyenaBlock, [40, 16, 4, 3, True, 1, False, True, 'concat', True, False, True, 1, 2]],  # 6 P4 (192ch, 40x40)
    # P5: 20x20, 256ch -- 2 HyenaBlocks
    [-1, 1, AConv, [256]],                                                                       # 7 (20x20, 256ch)
-   [-1, 1, HyenaBlock, [20, 16, 1, 1, True, 1, False, True, 'concat', True, False, True, 1, 2]],  # 8 P5 (256ch, 20x20)
+   [-1, 1, HyenaBlock, [20, 16, 4, 3, True, 1, False, True, 'concat', True, False, True, 1, 2]],  # 8 P5 (256ch, 20x20) -- gate_order=3 (P5-only test)
 
    # SPPELAN for multi-scale pooling at P5 -- same as GELAN-S
    [-1, 1, SPPELAN, [256, 128]],                                                            # 9 (256ch, 20x20)

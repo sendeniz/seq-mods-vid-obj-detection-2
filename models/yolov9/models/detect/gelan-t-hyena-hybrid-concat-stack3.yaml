@@ -1,0 +1,126 @@
+# Dual-path hybrid (CNN+Hyena at every backbone and neck site -- same design
+# as gelan-s-hyena-hybrid-noncausal-concat.yaml, our current best, 0.36804
+# 2-seed avg on coco_small) rebuilt at the OFFICIAL YOLOv9 gelan-t.yaml widths
+# (P2=32, P3=64, P4=96, P5=128 -- their own T-scale, NOT the Mamba-YOLO-T
+# width-matched variants). Backbone P4 stacked x3 (whole HyenaRepNCSPELAN4
+# block repeated, CNN cascade and Hyena branch both tripled together -- same
+# mechanism as gelan-s-hyena-hybrid-noncausal-concat-stack1131.yaml). Neck
+# untouched/unstacked, same as every other config in this project. Every
+# Hyena hyperparameter (filter_order, bi_fusion, gate_order, causal_kernel,
+# etc.) and img_size value is unchanged from the source hybrid config --
+# spatial resolution doesn't depend on channel width, only the widths
+# themselves change here, cross-referenced site-by-site against gelan-t.yaml.
+
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+anchors: 3
+backbone:
+- - -1
+  - 1
+  - Conv
+  - [16, 3, 2]
+- - -1
+  - 1
+  - Conv
+  - [32, 3, 2]
+- - -1
+  - 1
+  - HyenaELAN1
+  - [32, 32, 16, 160, 16, 1, 1, true, 1, false, true, concat, false, false, 1, 2,
+    true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false, concat]
+- - -1
+  - 1
+  - AConv
+  - [64]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [64, 64, 32, 3, 80, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - AConv
+  - [96]
+- - -1
+  - 3
+  - HyenaRepNCSPELAN4
+  - [96, 96, 48, 3, 40, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - AConv
+  - [128]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [128, 128, 64, 3, 20, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - SPPELAN
+  - [128, 64]
+head:
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 6]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [96, 96, 48, 3, 40, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 4]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [64, 64, 32, 3, 80, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - AConv
+  - [48]
+- - [-1, 12]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [96, 96, 48, 3, 40, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - AConv
+  - [64]
+- - [-1, 9]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [128, 128, 64, 3, 20, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - [15, 18, 21]
+  - 1
+  - DDetect
+  - [nc]

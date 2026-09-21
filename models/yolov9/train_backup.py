@@ -114,7 +114,7 @@ def train(hyp, opt, device, callbacks):  # hyp is path/to/hyp.yaml or hyp dictio
         ckpt = torch.load(weights, map_location='cpu')  # load checkpoint to CPU to avoid CUDA memory leak
         model = Model(cfg or ckpt['model'].yaml, ch=3, nc=nc, anchors=hyp.get('anchors')).to(device)  # create
         exclude = ['anchor'] if (cfg or hyp.get('anchors')) and not resume else []  # exclude keys
-        csd = ckpt['model'].float().state_dict()  # checkpoint state_dict as FP32
+        csd = {k: v.float() for k, v in ckpt['model'].items()}  # checkpoint state_dict as FP32 (ckpt['model'] is already a state_dict, see _safe_half_state_dict)
         csd = intersect_dicts(csd, model.state_dict(), exclude=exclude)  # intersect
         model.load_state_dict(csd, strict=False)  # load
         LOGGER.info(f'Transferred {len(csd)}/{len(model.state_dict())} items from {weights}')  # report
@@ -125,8 +125,10 @@ def train(hyp, opt, device, callbacks):  # hyp is path/to/hyp.yaml or hyp dictio
 
     amp = check_amp(model)  # check AMP
     #print('AMP:', amp)
-    # Set AMP to false causes nans and issues with S4ND
-    amp = False 
+    # Mixed precision is opt-in (--amp), off by default: it used to give NaNs with S4ND. The Hyena operator is safe under
+    # autocast only because fftconv2d and Hyena2DFilter.forward run in float32 (see hyena_model.py); the per-epoch
+    # validation below always runs in fp32 (half=False) since the FFT can't run in half precision.
+    amp = bool(getattr(opt, 'amp', False)) and amp
 
     # Freeze
     freeze = [f'model.{x}.' for x in (freeze if len(freeze) > 1 else range(freeze[0]))]  # layers to freeze
@@ -150,7 +152,12 @@ def train(hyp, opt, device, callbacks):  # hyp is path/to/hyp.yaml or hyp dictio
     nbs = 64  # nominal batch size
     accumulate = max(round(nbs / batch_size), 1)  # accumulate loss before optimizing
     hyp['weight_decay'] *= batch_size * accumulate / nbs  # scale weight_decay
-    optimizer = smart_optimizer(model, opt.optimizer, hyp['lr0'], hyp['momentum'], hyp['weight_decay'])
+    optimizer = smart_optimizer(model, opt.optimizer, hyp['lr0'], hyp['momentum'], hyp['weight_decay'],
+                                 freeze_hyena_decay_freq=opt.freeze_hyena_decay_freq,
+                                 hyena_decay_freq_lr_mult=opt.hyena_decay_freq_lr_mult,
+                                 zero_wd_hyena_kernel_ffn=opt.zero_wd_hyena_kernel_ffn,
+                                 full_wd_hyena_decay_freq=opt.full_wd_hyena_decay_freq,
+                                 hyena_block_lr_mult=opt.hyena_block_lr_mult)
 
     # Scheduler
     if opt.cos_lr:
@@ -279,6 +286,7 @@ def train(hyp, opt, device, callbacks):  # hyp is path/to/hyp.yaml or hyp dictio
         # dataset.mosaic_border = [b - imgsz, -b]  # height, width borders
 
         mloss = torch.zeros(3, device=device)  # mean losses
+        amp_skipped = 0  # optimizer steps skipped this epoch because the GradScaler found inf/NaN gradients (AMP only)
         if RANK != -1:
             train_loader.sampler.set_epoch(epoch)
         pbar = enumerate(train_loader)
@@ -326,8 +334,11 @@ def train(hyp, opt, device, callbacks):  # hyp is path/to/hyp.yaml or hyp dictio
             if ni - last_opt_step >= accumulate:
                 scaler.unscale_(optimizer)  # unscale gradients
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)  # clip gradients
+                scale_before = scaler.get_scale() if amp else 0.0
                 scaler.step(optimizer)  # optimizer.step
                 scaler.update()
+                if amp and scaler.get_scale() < scale_before:  # scale is halved exactly when a step was skipped
+                    amp_skipped += 1
                 optimizer.zero_grad()
                 if ema:
                     ema.update(model)
@@ -345,8 +356,14 @@ def train(hyp, opt, device, callbacks):  # hyp is path/to/hyp.yaml or hyp dictio
             # end batch ------------------------------------------------------------------------------------------------
 
         # Scheduler
-        lr = [x['lr'] for x in optimizer.param_groups]  # for loggers
+        # capped at 3: the CSV/TensorBoard loggers have a fixed x/lr0-x/lr2 column
+        # count and don't know about extra param groups (e.g. hyena_decay_freq_lr_mult's
+        # 4th group) -- logging more than 3 crashes results.csv's fixed-width formatting.
+        # Doesn't affect training itself, only what's visible per-epoch in the logs.
+        lr = [x['lr'] for x in optimizer.param_groups[:3]]  # for loggers
         scheduler.step()
+        if amp:  # watch for a collapsing loss scale / many skipped steps (invisible in the loss curves)
+            LOGGER.info(f'AMP: epoch {epoch} grad scale {scaler.get_scale():g}, skipped optimizer steps {amp_skipped}')
 
         if RANK in {-1, 0}:
             # mAP
@@ -357,7 +374,7 @@ def train(hyp, opt, device, callbacks):  # hyp is path/to/hyp.yaml or hyp dictio
                 results, maps, _ = validate.run(data_dict,
                                                 batch_size=batch_size // WORLD_SIZE * 2,
                                                 imgsz=imgsz,
-                                                half=amp,#half=amp,
+                                                half=False,  # always fp32: complex FFT ops don't support half, see --amp
                                                 model=ema.ema,
                                                 single_cls=single_cls,
                                                 dataloader=val_loader,
@@ -385,6 +402,7 @@ def train(hyp, opt, device, callbacks):  # hyp is path/to/hyp.yaml or hyp dictio
                     'optimizer': optimizer.state_dict(),
                     'opt': vars(opt),
                     'git': GIT_INFO,  # {remote, branch, commit} if a git repo
+                    'wandb_id': loggers.wandb.wandb_run.id if getattr(loggers, 'wandb', None) and loggers.wandb.wandb_run else None,
                     'date': datetime.now().isoformat()}
 
                 # Save last, best and delete
@@ -430,7 +448,8 @@ def train(hyp, opt, device, callbacks):  # hyp is path/to/hyp.yaml or hyp dictio
                         verbose=True,
                         plots=plots,
                         callbacks=callbacks,
-                        compute_loss=compute_loss)  # val best model with plots
+                        compute_loss=compute_loss,
+                        half=False)  # val best model with plots; half=False bc HyenaBlock's complex FFT ops don't support ComplexHalf
                     if is_coco:
                         callbacks.run('on_fit_epoch_end', list(mloss) + list(results) + lr, epoch, best_fitness, fi)
 
@@ -465,6 +484,17 @@ def parse_opt(known=False):
     parser.add_argument('--multi-scale', action='store_true', help='vary img-size +/- 50%%')
     parser.add_argument('--single-cls', action='store_true', help='train multi-class data as single-class')
     parser.add_argument('--optimizer', type=str, choices=['SGD', 'Adam', 'AdamW', 'LION'], default='SGD', help='optimizer')
+    parser.add_argument('--freeze-hyena-decay-freq', action='store_true',
+                         help='freeze HyenaBlock log_decay*/freq params at their init value (off by default)')
+    parser.add_argument('--hyena-decay-freq-lr-mult', type=float, default=None,
+                         help='train HyenaBlock log_decay*/freq params at lr * this multiplier (off/None by default)')
+    parser.add_argument('--zero-wd-hyena-kernel-ffn', action='store_true',
+                         help='zero weight decay on Hyena kernel FFN Linear weights, matching original Hyena default (off by default)')
+    parser.add_argument('--full-wd-hyena-decay-freq', action='store_true',
+                         help='give HyenaBlock log_decay*/freq params the same weight decay as ordinary weights, instead of their default zero decay (off by default)')
+    parser.add_argument('--hyena-block-lr-mult', type=float, default=None,
+                         help='train every parameter in every HyenaBlock at lr * this multiplier, same warmup/decay shape (off/None by default)')
+    parser.add_argument('--amp', action='store_true', help='fp16 mixed precision (off by default; Hyena FFT/kernel run in float32)')
     parser.add_argument('--sync-bn', action='store_true', help='use SyncBatchNorm, only available in DDP mode')
     parser.add_argument('--workers', type=int, default=8, help='max dataloader workers (per RANK in DDP mode)')
     parser.add_argument('--project', default=ROOT / 'runs/train', help='save to project/name')
@@ -507,8 +537,11 @@ def main(opt, callbacks=Callbacks()):
                 d = yaml.safe_load(f)
         else:
             d = torch.load(last, map_location='cpu')['opt']
+        user_cfg = d.get('cfg')  # save before opt.yaml overwrites opt -- ckpt['model'] is a
+        # half-precision state_dict (see _safe_half_state_dict), not a Model, so the usual
+        # ckpt['model'].yaml fallback for rebuilding the architecture on resume doesn't work
         opt = argparse.Namespace(**d)  # replace
-        opt.cfg, opt.weights, opt.resume = '', str(last), True  # reinstate
+        opt.cfg, opt.weights, opt.resume = user_cfg, str(last), True  # reinstate
         if is_url(opt_data):
             opt.data = check_file(opt_data)  # avoid HUB resume auth timeout
     else:

@@ -54,14 +54,21 @@ def cauchy_naive(v, z, w, conj=True):
         z = z.to(target_device)
     if w.device != target_device:
         w = w.to(target_device)
-    
-    # Original computation
-    if conj:
-        v = _conj(v)
-        w = _conj(w)
-    
-    cauchy_matrix = v.unsqueeze(-1) / (z.unsqueeze(-2) - w.unsqueeze(-1))  # (... N L)
-    return torch.sum(cauchy_matrix, dim=-2)
+
+    # TEST_FORCE_AMP: division near-poles + sum reduction is precision-fragile --
+    # force full complex64 regardless of any outer autocast context, since this is
+    # exactly the kind of computation (division with a denominator that can approach
+    # zero) that overflows/NaNs under reduced precision. To revert: remove the
+    # `with autocast(enabled=False)` block and the .cfloat() casts, restore the
+    # original unwrapped computation below.
+    with torch.cuda.amp.autocast(enabled=False):
+        v, z, w = v.cfloat(), z.cfloat(), w.cfloat()
+        if conj:
+            v = _conj(v)
+            w = _conj(w)
+
+        cauchy_matrix = v.unsqueeze(-1) / (z.unsqueeze(-2) - w.unsqueeze(-1))  # (... N L)
+        return torch.sum(cauchy_matrix, dim=-2)
 
 def cauchy_lazy(v, z, w, conj=True):
     if conj:

@@ -30,19 +30,95 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from models.common import Conv, RepNCSP
+
 
 class SineActivation(nn.Module):
     # sine activation with learnable frequency -- same trick as Hyena paper
     # forces the FFN to learn high-frequency spatial patterns in the kernel
-    def __init__(self, dim, w=10, train_freq=True):
+    #
+    # freq_init='uniform' (default): every unit starts at the same frequency w --
+    # base behavior, unchanged. Once trainable (see smart_optimizer fix), units DO
+    # drift apart on their own -- confirmed on a trained checkpoint: freq spread
+    # 0.81-2.09 across units -- but they all start from an identical point.
+    # freq_init='log_spaced': spreads the dim units log-uniformly from w*0.8 to
+    # w*2.1 at init instead of all starting identical -- same structured-init
+    # principle as S4D's own dt initialization, calibrated directly from the
+    # spread observed once freq was allowed to train.
+    def __init__(self, dim, w=10, train_freq=True, freq_init='uniform'):
         super().__init__()
-        self.freq = nn.Parameter(w * torch.ones(1, dim)) if train_freq else w * torch.ones(1, dim)
+        assert freq_init in ('uniform', 'log_spaced'), \
+            f"freq_init must be 'uniform' or 'log_spaced', got '{freq_init}'"
+        if freq_init == 'log_spaced':
+            init_vals = w * torch.exp(torch.linspace(math.log(0.8), math.log(2.1), dim)).unsqueeze(0)
+        else:
+            init_vals = w * torch.ones(1, dim)
+        self.freq = nn.Parameter(init_vals) if train_freq else init_vals
 
     def forward(self, x):
         return torch.sin(self.freq * x)
 
 
-def fftconv2d(u, h, D=None):
+class DampedSineActivation(nn.Module):
+    # g(x) = exp(-scale * |x|) * sin(freq * x) -- sine with a per-unit
+    # learnable local decay, giving each hidden unit its own effective range
+    # instead of SineActivation's global (unbounded) oscillation.
+    #
+    # Deliberately an EXPONENTIAL window, not Gabor/WIRE's Gaussian one --
+    # exp(-scale*|x|) is the actual functional form of a damped SSM
+    # eigenmode's impulse response (exp(lambda*t), complex lambda =
+    # -rate + i*freq, has real part exp(-rate*t): linear-in-t inside the
+    # exponent, not quadratic). log_decay already uses this same exponential
+    # shape, globally, for the whole kernel -- this applies the same idea
+    # per hidden unit instead, letting the final linear combination compose
+    # multiple differently-localized-and-oscillating pieces rather than one
+    # global window. log_decay itself is untouched and independent of this.
+    #
+    # scale is parameterized as exp(log_scale) (same convention as log_decay
+    # elsewhere in this file) so it can't go negative -- a negative scale
+    # would make the term grow without bound instead of decay.
+    #
+    # scale_init=0.1 (not 1.0): calibrated via diagnostic on a fresh instance
+    # of our own model (measuring the actual pre-activation range the FFN
+    # produces) so the envelope starts close to identity (mean ~0.96-0.97,
+    # min ~0.87-0.91 at the tails) rather than meaningfully attenuating
+    # signal from step 0 -- same "start gentle, let training decide"
+    # principle validated elsewhere in this project (D's zero-init working,
+    # use_residual_concat's non-identity init hurting).
+    def __init__(self, dim, w=10, train_freq=True, freq_init='uniform', scale_init=0.1):
+        super().__init__()
+        assert freq_init in ('uniform', 'log_spaced'), \
+            f"freq_init must be 'uniform' or 'log_spaced', got '{freq_init}'"
+        if freq_init == 'log_spaced':
+            freq_vals = w * torch.exp(torch.linspace(math.log(0.8), math.log(2.1), dim)).unsqueeze(0)
+        else:
+            freq_vals = w * torch.ones(1, dim)
+        log_scale_vals = math.log(scale_init) * torch.ones(1, dim)
+        self.freq = nn.Parameter(freq_vals) if train_freq else freq_vals
+        self.log_scale = nn.Parameter(log_scale_vals) if train_freq else log_scale_vals
+
+    def forward(self, x):
+        scale = self.log_scale.exp()
+        return torch.exp(-scale * x.abs()) * torch.sin(self.freq * x)
+
+
+def fftconv2d(u, h, D=None, causal=True):
+    """
+    Public entry point: runs _fftconv2d_impl (see its docstring for the padding / causal / D semantics) in float32.
+
+    Under fp16/bf16 autocast the FFT cannot run in half precision (cuFFT only supports power-of-two sizes there and
+    the 2x zero-padding makes them non-powers of two; complex-half ops are also unsupported), and the frequency-domain
+    product has a large dynamic range. So u, h and D are cast to float32, the convolution is done in float32, and the
+    result is cast back to u's dtype -- the same cast-up / cast-back scheme Wessels et al.'s nvSubquadratic uses.
+    With float32 inputs (fp32 training, evaluation) every cast is a no-op, so the output is bit-identical to
+    calling _fftconv2d_impl directly.
+    """
+    with torch.autocast(device_type=u.device.type, enabled=False):
+        y = _fftconv2d_impl(u.float(), h.float(), None if D is None else D.float(), causal)
+    return y.to(u.dtype)
+
+
+def _fftconv2d_impl(u, h, D=None, causal=True):
     """
     2D FFT convolution -- same idea as S4ND's FFT convolution but in 2D directly.
     Zero-pads to 2x size to avoid circular convolution artifacts at the edges.
@@ -52,6 +128,25 @@ def fftconv2d(u, h, D=None):
     D: (C,) or None  optional learnable skip -- same as SSM's D term: y = conv(u,h) + D*u
                      both S4ND and Hyena have this, they just call it different things
                      if None (default) behavior is identical to before, nothing breaks
+    causal: bool     which HxW window of the full 2Hx2W linear convolution to keep.
+
+        causal=True (default): crops [:H, :W], giving
+            y[a,b] = sum_{p,q >= 0} h[p,q] * u[a-p, b-q]
+        i.e. output (a,b) only reads inputs UP AND TO THE LEFT of it -- a 2D
+        generalization of 1D Hyena's autoregressive causality. That constraint is
+        required for language modeling but has no motivation for images: each pixel
+        is structurally blind to ~3/4 of the feature map, and how much context it
+        gets depends on where it sits (pixel (0,0) sees only itself). Kept as the
+        default only so existing configs/checkpoints stay bit-for-bit reproducible.
+
+        causal=False: crops the window centred on zero shift, giving support on
+        BOTH sides in both axes -- a genuine full-2D convolution in a single pass.
+        Kernel index (H//2, W//2) becomes the "self" tap, so the positional grid and
+        decay must be centred to match (see Hyena2DFilter's causal_kernel arg) or
+        the kernel's peak lands off-target.
+
+        Note the FFT already computes every shift either way; this only chooses which
+        slice to keep, so the two modes cost exactly the same.
     returns: (B, C, H, W)
     """
     B, C, H, W = u.shape
@@ -66,7 +161,10 @@ def fftconv2d(u, h, D=None):
     y = torch.fft.irfft2(Y_f, s=(fft_h, fft_w))          # (B, C, fft_h, fft_w)
 
     # crop back to original spatial size
-    y = y[..., :H, :W]
+    if causal:
+        y = y[..., :H, :W]
+    else:
+        y = y[..., H // 2:H // 2 + H, W // 2:W // 2 + W]
 
     # D skip: direct feedthrough from input to output, same as SSM y = Cx + Du
     # zero-init means this contributes nothing at the start of training
@@ -75,6 +173,31 @@ def fftconv2d(u, h, D=None):
         y = y + D.view(1, C, 1, 1) * u
 
     return y
+
+
+def _solve_head_filter_order(emb_dim, filter_order, kernel_layers, filter_head_dim, d_model, n_heads):
+    """
+    Exact per-head hidden width so that n_heads independent FFNs have the same total
+    param count as the single shared FFN (filter_order wide, d_model output) they replace.
+
+    Kernel-FFN param count as a function of hidden width x, for one head:
+        emb_dim*x + x  (input layer + bias)
+      + kernel_layers*(x*x + x)  (hidden layers + bias)
+      + x*filter_head_dim  (output layer, no bias)
+      = kernel_layers*x^2 + x*(emb_dim + 1 + kernel_layers + filter_head_dim)
+
+    Summed over n_heads and set equal to the single-FFN total gives a quadratic in x
+    (the 1/sqrt(n_heads) heuristic only matches the hidden-layer term exactly; the
+    input/output terms scale differently, which is why it drifts at deeper stages).
+    """
+    single_total = ((emb_dim * filter_order + filter_order)
+                    + kernel_layers * (filter_order ** 2 + filter_order)
+                    + filter_order * d_model)
+    a = n_heads * kernel_layers
+    b = n_heads * (emb_dim + 1 + kernel_layers + filter_head_dim)
+    c = -single_total
+    x = (-b + math.sqrt(b * b - 4 * a * c)) / (2 * a)
+    return max(1, round(x))
 
 
 class Hyena2DFilter(nn.Module):
@@ -90,25 +213,72 @@ class Hyena2DFilter(nn.Module):
 
     This gives a full-rank kernel -- no outer product factorization needed.
     """
-    def __init__(self, d_model, img_size, bands=1, filter_order=16, kernel_layers=2, w=1, learnable_pe=False):
+    def __init__(self, d_model, img_size, bands=1, filter_order=16, kernel_layers=2, w=1, learnable_pe=False,
+                 use_multi_head_filter=False, filter_head_dim=32, drop_raw_coords=False,
+                 decay_type='isotropic', kernel_activation='sine', decay_init='zero', freq_init='uniform',
+                 scale_init=0.1, share_kernel_activation=True, causal_kernel=True):
         super().__init__()
+        assert kernel_activation in ('sine', 'gelu', 'damped_sine'), \
+            f"kernel_activation must be 'sine', 'gelu', or 'damped_sine', got '{kernel_activation}'"
+        self.kernel_activation = kernel_activation
         self.d_model = d_model
         self.img_size = img_size
         self.learnable_pe = learnable_pe
+        self.use_multi_head_filter = use_multi_head_filter
+        assert decay_type in ('isotropic', 'anisotropic', 'multiscale', 'none'), \
+            f"decay_type must be 'isotropic', 'anisotropic', 'multiscale', or 'none', got '{decay_type}'"
+        self.decay_type = decay_type
+        assert decay_init in ('zero', 'log_spaced'), \
+            f"decay_init must be 'zero' or 'log_spaced', got '{decay_init}'"
+        self.decay_init = decay_init
+        self.freq_init = freq_init
+        # causal_kernel=True (default): kernel offsets run 0..H-1, so the "self" tap is
+        # index (0,0) and the kernel only reaches up/left -- see fftconv2d's docstring.
+        # causal_kernel=False: offsets are centred on zero, self tap at (H//2, W//2),
+        # kernel reaches in all four directions. Must be set consistently with the
+        # `causal` arg passed to fftconv2d, or the decay peak lands off-target.
+        #
+        # Coordinate scale is deliberately preserved between the two modes: causal uses
+        # linspace(0, 1) and centred uses linspace(-0.5, 0.5), both spanning exactly 1.0
+        # across H pixels. Using linspace(-1, 1) instead would span 2.0 over the same
+        # pixels, silently halving every kernel's reach in real terms and invalidating
+        # decay_init='log_spaced''s empirically calibrated 0.4-3.0 range -- which would
+        # confound the causality change with an unintended reach change.
+        self.causal_kernel = causal_kernel
+        self.bands = bands
+        self.drop_raw_coords = drop_raw_coords
+        # resample='bilinear' (default): off-build sizes bilinearly resize the stored positional grid.
+        # resample='analytic': recompute the features on the new grid (see _analytic_features). Only affects
+        # sizes != img_size, i.e. never training at the build size. Toggle with set_hyena_resample().
+        self.resample = 'bilinear'
 
         # positional encoding: [i, j] + [cos, sin] for each frequency band, per axis
         # emb_dim = 2 (coords) + 4*bands (sin/cos per axis per band)
-        emb_dim = 2 + 4 * bands
+        #
+        # drop_raw_coords=False (default): includes raw grid_i/grid_j -- base behavior unchanged.
+        # drop_raw_coords=True: omits them. Measured correlation between grid_i and its own axis's
+        # lowest-frequency sine term is -0.77 (matches the classical Fourier/sawtooth decomposition
+        # of a linear ramp, dominated by low-frequency sine harmonics with 1/k-decaying weight) --
+        # the FFN's own first layer can already reconstruct an approximation of the raw coordinate
+        # from the (already mutually orthogonal) sine/cosine harmonics, so keeping both is largely
+        # redundant. Everything else in z (cross-axis, cross-frequency, coord-vs-cosine) is already
+        # close to orthogonal, verified numerically -- this is the one identified exception.
+        emb_dim = (0 if drop_raw_coords else 2) + 4 * bands
 
         # build the 2D positional encoding grid
         H = W = img_size
-        i_coord = torch.linspace(0, 1, H)
-        j_coord = torch.linspace(0, 1, W)
+        if causal_kernel:
+            i_coord = torch.linspace(0, 1, H)
+            j_coord = torch.linspace(0, 1, W)
+        else:
+            # centred on the self tap at (H//2, W//2); same 1.0 total span as above
+            i_coord = torch.linspace(-0.5, 0.5, H)
+            j_coord = torch.linspace(-0.5, 0.5, W)
         grid_i, grid_j = torch.meshgrid(i_coord, j_coord, indexing='ij')  # (H, W)
 
         freqs = torch.linspace(1, bands, bands) * 2 * math.pi  # frequency bands
 
-        parts = [grid_i.unsqueeze(-1), grid_j.unsqueeze(-1)]   # raw position coords
+        parts = [] if drop_raw_coords else [grid_i.unsqueeze(-1), grid_j.unsqueeze(-1)]   # raw position coords
         for f in freqs.tolist():
             parts += [
                 torch.cos(f * grid_i).unsqueeze(-1),
@@ -129,47 +299,274 @@ class Hyena2DFilter(nn.Module):
             # default: completely fixed buffer, no gradient, base behavior unchanged
             self.register_buffer('z', z)
 
-        # distance from (0,0) for exponential decay window
+        # distance from the "self" tap, for the exponential decay window
         # forces kernel to be compact -- same role as Hyena's ExponentialModulation
+        # this needs no causal/centred branch of its own: grid_i/grid_j are already zero
+        # at the self tap in both modes (index (0,0) when causal, (H//2, W//2) when
+        # centred), so the decay peak automatically follows the grid
         dist = torch.sqrt(grid_i ** 2 + grid_j ** 2)   # (H, W)
         self.register_buffer('dist', dist)
 
-        # learnable decay rate per output channel
-        self.log_decay = nn.Parameter(torch.zeros(d_model))
+        # decay_type='isotropic' (default): one learnable decay rate per channel, applied to
+        # the radially-symmetric dist above -- base behavior, unchanged.
+        # decay_type='anisotropic': two learnable rates per channel (i-axis, j-axis) instead of
+        # one, decay = exp(-sqrt((exp(log_decay_i)*i)^2 + (exp(log_decay_j)*j)^2)) -- a strict
+        # generalization, reduces to the isotropic case exactly when the two rates are equal.
+        # Motivated by images/detection having genuinely anisotropic statistics (aspect ratios,
+        # object orientation) that a radially-symmetric envelope can't represent.
+        # decay_type='multiscale': learned mixture of two exponentials at different rates per
+        # channel, decay = sigmoid(mix_logit)*exp(-exp(log_decay_short)*dist)
+        #                 + (1-sigmoid(mix_logit))*exp(-exp(log_decay_long)*dist)
+        # -- reduces to the isotropic case when the two rates are equal (mix weight then
+        # irrelevant). Still radially symmetric (uses dist, not grid_i/grid_j) -- this is
+        # about scale, not direction, orthogonal to the anisotropic variant above. Motivated
+        # by a single channel wanting to represent both short- and long-range structure at
+        # once (e.g. small vs. large instances of the same object class) rather than being
+        # forced to one characteristic decay length. mix_logit init 0 (sigmoid=0.5, equal
+        # blend) so training starts from a neutral mixture, not favoring either scale.
+        # decay_type='none': no decay window at all (decay=1 everywhere) -- no params created.
+        # Tests whether the compactness constraint itself helps, rather than which shape it
+        # takes. The decay window's whole purpose is forcing the kernel toward local/compact
+        # support, which works against this architecture's own "global receptive field" premise
+        # -- this checks whether that constraint is earning its keep or just an artificial
+        # restriction, independent of the shape questions the other variants test.
+        if decay_type == 'anisotropic':
+            self.register_buffer('grid_i', grid_i)   # (H, W)
+            self.register_buffer('grid_j', grid_j)   # (H, W)
+            self.log_decay_i = nn.Parameter(torch.zeros(d_model))
+            self.log_decay_j = nn.Parameter(torch.zeros(d_model))
+        elif decay_type == 'multiscale':
+            self.log_decay_short = nn.Parameter(torch.zeros(d_model))
+            self.log_decay_long = nn.Parameter(torch.zeros(d_model))
+            self.mix_logit = nn.Parameter(torch.zeros(d_model))
+        elif decay_type == 'none':
+            pass   # no decay parameters at all
+        else:
+            # learnable decay rate per output channel
+            #
+            # decay_init='zero' (default): every channel starts at rate=1 (log_decay=0) --
+            # base behavior, unchanged. Once trainable (see smart_optimizer fix), channels DO
+            # drift apart on their own -- confirmed on a trained checkpoint: rate spread
+            # 0.41-3.24 across channels -- but they all start from an identical point and
+            # have to find that spread from scratch.
+            # decay_init='log_spaced': spreads the d_model channels log-uniformly from
+            # rate=0.4 to rate=3.0 at init instead of all starting at rate=1 -- same
+            # structured-init principle as S4D's own dt initialization (verified directly in
+            # the vendored S4D code: dt is drawn log-uniformly per channel, not identically
+            # -- see src/models/sequence/kernels/ssm.py init_dt). Range calibrated directly
+            # from the spread already observed empirically once log_decay was allowed to
+            # train.
+            if decay_init == 'log_spaced':
+                init_vals = torch.linspace(math.log(0.4), math.log(3.0), d_model)
+            else:
+                init_vals = torch.zeros(d_model)
+            self.log_decay = nn.Parameter(init_vals)
 
-        # FFN with sine activations: maps positional encoding to kernel values
-        # sine activations are key -- they let the FFN represent high-frequency
-        # spatial patterns that ReLU/GELU would struggle with
-        act = SineActivation(dim=filter_order, w=w)
-        layers = [nn.Linear(emb_dim, filter_order), act]
-        for _ in range(kernel_layers):
-            layers += [nn.Linear(filter_order, filter_order), act]
-        layers.append(nn.Linear(filter_order, d_model, bias=False))
-        self.ffn = nn.Sequential(*layers)
+        # FFN mapping positional encoding to kernel values.
+        #
+        # kernel_activation='sine' (default): SIREN-style -- a learnable-frequency sine
+        # nonlinearity at every layer, which lets the FFN represent high-frequency spatial
+        # patterns that a fixed nonlinearity would struggle with. This is what the whole
+        # model has used so far (see SineActivation above).
+        # kernel_activation='gelu': drops the sine nonlinearity for a standard GELU, relying
+        # instead on the Fourier-feature positional encoding (z's cos/sin bands, already
+        # built above) to supply the high-frequency content -- same idea as Tancik et al.
+        # 2020 ("Fourier Features Let Networks Learn High-Frequency Functions in
+        # Low-Dimensional Domains"), which found the encoding does most of the work and a
+        # plain MLP on top is enough. Motivated by SIREN's own well-known sensitivity to its
+        # frequency parameter's scale/init -- exactly what we found empirically for `freq`
+        # (large gradients, likely needs a tuned LR we don't currently have). GELU has no
+        # such frequency parameter, so this sidesteps that sensitivity entirely rather than
+        # needing to tune around it.
+        #
+        # use_multi_head_filter=False (default): one shared FFN produces all d_model channels --
+        # every channel's spatial kernel is a linear recombination of the same hidden basis
+        # (rank <= filter_order). Base behavior, unchanged.
+        #
+        # use_multi_head_filter=True: d_model // filter_head_dim independent FFNs (same head_dim
+        # convention as multi-head attention -- fixed channels-per-head, heads scale with width),
+        # each generating filter_head_dim channels from its own basis instead of everyone sharing
+        # one. Per-head hidden width is solved exactly (_solve_head_filter_order) so total
+        # kernel-FFN params match the single-FFN version's total, not just approximately (the
+        # earlier 1/sqrt(n_heads) heuristic only matched the hidden-layer term exactly and drifted
+        # at deeper/wider stages, down to 60% of the single-FFN param count at P5) -- this isolates
+        # "diversity of basis" from "more/less capacity", which was already tested via filter_order
+        # 16->32 and didn't help on its own. Each head also gets a different SineActivation
+        # frequency init so heads start from different spectral basins instead of co-adapting into
+        # near-duplicates (verified via cosine similarity on trained P2 heads: ~0, i.e. heads do
+        # diversify -- the open question this exact matching is meant to isolate is whether that
+        # diversity helps once the capacity confound is removed).
+        if use_multi_head_filter:
+            assert d_model % filter_head_dim == 0, \
+                f"d_model ({d_model}) must be divisible by filter_head_dim ({filter_head_dim})"
+            n_heads = d_model // filter_head_dim
+            head_filter_order = _solve_head_filter_order(
+                emb_dim, filter_order, kernel_layers, filter_head_dim, d_model, n_heads)
+            self.filter_heads = nn.ModuleList()
+
+            def make_head_act(head_idx):
+                if kernel_activation == 'sine':
+                    return SineActivation(dim=head_filter_order, w=w * (head_idx + 1), freq_init=freq_init)
+                elif kernel_activation == 'damped_sine':
+                    return DampedSineActivation(dim=head_filter_order, w=w * (head_idx + 1),
+                                                 freq_init=freq_init, scale_init=scale_init)
+                else:
+                    return nn.GELU()
+
+            for head_idx in range(n_heads):
+                # share_kernel_activation=True (default): one activation instance per head,
+                # reused at every layer of that head's FFN -- base behavior, unchanged.
+                # share_kernel_activation=False: independent instance per layer (same class,
+                # identical init) -- isolates "does untying help" from "does a different init
+                # help", see HyenaBlock/HyenaRepNCSPELAN4 docstring for the full rationale.
+                n_act_calls = kernel_layers + 1
+                if share_kernel_activation:
+                    head_act = make_head_act(head_idx)
+                    head_acts = [head_act] * n_act_calls
+                else:
+                    head_acts = [make_head_act(head_idx) for _ in range(n_act_calls)]
+                head_layers = [nn.Linear(emb_dim, head_filter_order), head_acts[0]]
+                for k in range(kernel_layers):
+                    head_layers += [nn.Linear(head_filter_order, head_filter_order), head_acts[k + 1]]
+                head_layers.append(nn.Linear(head_filter_order, filter_head_dim, bias=False))
+                self.filter_heads.append(nn.Sequential(*head_layers))
+        else:
+            def make_act():
+                if kernel_activation == 'sine':
+                    return SineActivation(dim=filter_order, w=w, freq_init=freq_init)
+                elif kernel_activation == 'damped_sine':
+                    return DampedSineActivation(dim=filter_order, w=w, freq_init=freq_init, scale_init=scale_init)
+                else:
+                    return nn.GELU()
+
+            n_act_calls = kernel_layers + 1
+            if share_kernel_activation:
+                act = make_act()
+                acts = [act] * n_act_calls
+            else:
+                acts = [make_act() for _ in range(n_act_calls)]
+            layers = [nn.Linear(emb_dim, filter_order), acts[0]]
+            for k in range(kernel_layers):
+                layers += [nn.Linear(filter_order, filter_order), acts[k + 1]]
+            layers.append(nn.Linear(filter_order, d_model, bias=False))
+            self.ffn = nn.Sequential(*layers)
+
+    def _analytic_features(self, H, W):
+        # Positional features recomputed exactly on the (H, W) grid instead of bilinearly resizing the stored
+        # ones. One isotropic coordinate pitch, 1/(max(H,W)-1), is used on both axes: a square map reproduces the
+        # stored linspace grid exactly, and a non-square map keeps a circular kernel circular (the per-axis
+        # normalisation of the bilinear path squashes the kernel along the shorter axis).
+        dev, dt = self.z.device, self.z.dtype
+        L = max(H, W)
+        ii = torch.arange(H, device=dev, dtype=dt)
+        jj = torch.arange(W, device=dev, dtype=dt)
+        if self.causal_kernel:
+            i_coord, j_coord = ii / (L - 1), jj / (L - 1)
+        else:
+            i_coord, j_coord = (ii - (H - 1) / 2) / (L - 1), (jj - (W - 1) / 2) / (L - 1)
+        grid_i, grid_j = torch.meshgrid(i_coord, j_coord, indexing='ij')
+        freqs = torch.linspace(1, self.bands, self.bands) * 2 * math.pi
+        parts = [] if self.drop_raw_coords else [grid_i.unsqueeze(-1), grid_j.unsqueeze(-1)]
+        for f in freqs.tolist():
+            parts += [
+                torch.cos(f * grid_i).unsqueeze(-1),
+                torch.sin(f * grid_i).unsqueeze(-1),
+                torch.cos(f * grid_j).unsqueeze(-1),
+                torch.sin(f * grid_j).unsqueeze(-1),
+            ]
+        z = torch.cat(parts, dim=-1)
+        dist = torch.sqrt(grid_i ** 2 + grid_j ** 2)
+        return z, grid_i, grid_j, dist
 
     def forward(self, H, W):
+        # Always float32: under fp16/bf16 autocast the sine-MLP's high-frequency phase and the exponential decay would be
+        # quantised (Wessels et al.'s kernel generator guards its SIREN the same way). With autocast off (fp32 training,
+        # evaluation) this is a no-op, so the kernel is bit-identical to calling _forward directly.
+        with torch.autocast(device_type=self.z.device.type, enabled=False):
+            return self._forward(H, W)
+
+    def _forward(self, H, W):
         # resize positional encoding if the feature map size changed (e.g. rectangular input)
-        if H != self.img_size or W != self.img_size:
+        if (H != self.img_size or W != self.img_size) and self.resample == 'analytic' and not self.learnable_pe:
+            z, grid_i, grid_j, dist = self._analytic_features(H, W)
+        elif H != self.img_size or W != self.img_size:
             z = F.interpolate(
                 self.z.permute(2, 0, 1).unsqueeze(0),    # (1, emb_dim, H0, W0)
                 size=(H, W), mode='bilinear', align_corners=False
             ).squeeze(0).permute(1, 2, 0)                # (H, W, emb_dim)
-            dist = F.interpolate(
-                self.dist.unsqueeze(0).unsqueeze(0),      # (1, 1, H0, W0)
-                size=(H, W), mode='bilinear', align_corners=False
-            ).squeeze()                                   # (H, W)
+            if self.decay_type == 'anisotropic':
+                grid_i = F.interpolate(
+                    self.grid_i.unsqueeze(0).unsqueeze(0), size=(H, W),
+                    mode='bilinear', align_corners=False
+                ).squeeze()                               # (H, W)
+                grid_j = F.interpolate(
+                    self.grid_j.unsqueeze(0).unsqueeze(0), size=(H, W),
+                    mode='bilinear', align_corners=False
+                ).squeeze()                               # (H, W)
+            else:
+                dist = F.interpolate(
+                    self.dist.unsqueeze(0).unsqueeze(0),      # (1, 1, H0, W0)
+                    size=(H, W), mode='bilinear', align_corners=False
+                ).squeeze()                                   # (H, W)
         else:
-            z, dist = self.z, self.dist
+            z = self.z
+            if self.decay_type == 'anisotropic':
+                grid_i, grid_j = self.grid_i, self.grid_j
+            else:
+                dist = self.dist
 
         # generate full-rank 2D kernel from positional encodings
-        h = self.ffn(z)    # (H, W, d_model)
+        if self.use_multi_head_filter:
+            h = torch.cat([head(z) for head in self.filter_heads], dim=-1)   # (H, W, d_model)
+        else:
+            h = self.ffn(z)    # (H, W, d_model)
 
         # exponential decay: kernel values far from (0,0) are suppressed
-        # each channel can learn its own decay rate via log_decay
-        decay = torch.exp(-self.log_decay.exp() * dist.unsqueeze(-1))   # (H, W, d_model)
-        h = h * decay
+        if self.decay_type == 'anisotropic':
+            # separate learnable rate per axis per channel -- reduces exactly to the
+            # isotropic case when log_decay_i == log_decay_j
+            # eps inside sqrt: d(sqrt(x))/dx = 1/(2*sqrt(x)) is infinite at x=0, which is
+            # hit at the origin (0,0) every forward pass since both terms are exactly zero
+            # there regardless of the learned rates -- caused immediate NaN gradients on
+            # the very first backward pass. The isotropic version never hits this because
+            # its dist is a fixed buffer (no learnable params inside the sqrt to
+            # differentiate). eps=1e-8 is small enough not to meaningfully change values.
+            dist_aniso = torch.sqrt(
+                (self.log_decay_i.exp() * grid_i.unsqueeze(-1)) ** 2
+                + (self.log_decay_j.exp() * grid_j.unsqueeze(-1)) ** 2
+                + 1e-8
+            )   # (H, W, d_model)
+            decay = torch.exp(-dist_aniso)
+        elif self.decay_type == 'multiscale':
+            # learned mixture of two exponentials at different rates -- reduces to isotropic
+            # when log_decay_short == log_decay_long
+            d = dist.unsqueeze(-1)   # (H, W, 1)
+            decay_short = torch.exp(-self.log_decay_short.exp() * d)
+            decay_long = torch.exp(-self.log_decay_long.exp() * d)
+            mix = torch.sigmoid(self.mix_logit)   # (d_model,)
+            decay = mix * decay_short + (1 - mix) * decay_long   # (H, W, d_model)
+        elif self.decay_type == 'none':
+            # no decay window -- kernel keeps full global support, unmodified by distance
+            decay = None
+        else:
+            # each channel can learn its own decay rate via log_decay
+            decay = torch.exp(-self.log_decay.exp() * dist.unsqueeze(-1))   # (H, W, d_model)
+        if decay is not None:
+            h = h * decay
 
         return h.permute(2, 0, 1)   # (d_model, H, W)
+
+
+def set_hyena_resample(model, mode):
+    """Set the off-build-size positional resampling mode ('bilinear' or 'analytic') on every Hyena2DFilter in
+    `model`. Returns how many filters were switched. Only affects sizes != the build size."""
+    assert mode in ('bilinear', 'analytic'), mode
+    n = 0
+    for m in model.modules():
+        if isinstance(m, Hyena2DFilter):
+            m.resample = mode
+            n += 1
+    return n
 
 
 class HyenaBlock(nn.Module):
@@ -186,8 +583,16 @@ class HyenaBlock(nn.Module):
     def __init__(self, c1, img_size=20, filter_order=16, bands=1, kernel_layers=2,
                  bidirectional=True, w=1, use_pe=False, use_gate=False, bi_fusion='add',
                  use_d_skip=False, learnable_pe=False, use_channel_mix_ffn=False,
-                 kernel_order=1, gate_order=2):
+                 kernel_order=1, gate_order=2, use_multi_head_filter=False, filter_head_dim=32,
+                 drop_raw_coords=False, decay_type='isotropic', use_residual_concat=False,
+                 kernel_activation='sine', decay_init='zero', freq_init='uniform', scale_init=0.1,
+                 share_kernel_activation=True, causal_kernel=True):
         super().__init__()
+        # causal_kernel=True (default) reproduces existing behaviour exactly; False makes
+        # the FFT conv two-sided in both axes. Threaded to BOTH the filters (which centre
+        # their positional grid/decay) and every fftconv2d call (which centres its crop) --
+        # these must agree or the kernel's decay peak is misaligned with its self tap.
+        self.causal_kernel = causal_kernel
         self.bidirectional = bidirectional
         self.use_pe = use_pe
         self.use_gate = use_gate
@@ -197,6 +602,15 @@ class HyenaBlock(nn.Module):
         assert bi_fusion in ('add', 'concat'), f"bi_fusion must be 'add' or 'concat', got '{bi_fusion}'"
         self.bi_fusion = bi_fusion
         self.use_d_skip = use_d_skip
+
+        # residual concat: same upgrade bi_fusion='concat' already validated for combining
+        # fwd/bwd directions (learned, per-channel-adaptive mix beats a fixed 1:1 sum) -- here
+        # applied to the block's own residual (processed output vs. pre-block input) instead.
+        # use_residual_concat=False (default): plain y = y + residual, base behavior unchanged
+        self.use_residual_concat = use_residual_concat
+        if use_residual_concat:
+            self.fuse_residual = nn.Conv2d(2 * c1, c1, kernel_size=1)
+            self.residual_norm = nn.LayerNorm(2 * c1)
 
         # D skip: learnable per-channel direct feedthrough, same as SSM's D matrix
         # zero-init so at the start of training it contributes nothing -- base behavior preserved
@@ -245,6 +659,14 @@ class HyenaBlock(nn.Module):
             self.out_proj = nn.Conv2d(c1, c1, kernel_size=1)
             self.short_conv = nn.Conv2d(n_splits * c1, n_splits * c1,
                                         kernel_size=3, padding=1, groups=n_splits * c1)
+            # scaffolding for gate_order>2: LayerNorm between successive gate->FFT cycles,
+            # giving each extra cycle the fresh normalization context that stacked Transformer
+            # layers get but sequential depth within one block otherwise lacks. No-op at the
+            # default gate_order=2 (n_gate_pairs=1 -> 0 inter-cycle norms needed).
+            n_inter_norms = max(0, n_gate_pairs - 1)
+            self.inter_gate_norm_fwd = nn.ModuleList([nn.LayerNorm(c1) for _ in range(n_inter_norms)])
+            if bidirectional:
+                self.inter_gate_norm_bwd = nn.ModuleList([nn.LayerNorm(c1) for _ in range(n_inter_norms)])
         else:
             # no gating: short conv only processes c1 channels
             self.short_conv = nn.Conv2d(c1, c1, kernel_size=3, padding=1, groups=c1)
@@ -257,6 +679,11 @@ class HyenaBlock(nn.Module):
                 d_model=c1, img_size=img_size, bands=bands,
                 filter_order=filter_order, kernel_layers=kernel_layers,
                 w=w, learnable_pe=learnable_pe,
+                use_multi_head_filter=use_multi_head_filter, filter_head_dim=filter_head_dim,
+                drop_raw_coords=drop_raw_coords, decay_type=decay_type,
+                kernel_activation=kernel_activation, decay_init=decay_init, freq_init=freq_init,
+                scale_init=scale_init, share_kernel_activation=share_kernel_activation,
+                causal_kernel=causal_kernel,
             ) for _ in range(n_filters)
         ])
         if bidirectional:
@@ -265,6 +692,11 @@ class HyenaBlock(nn.Module):
                     d_model=c1, img_size=img_size, bands=bands,
                     filter_order=filter_order, kernel_layers=kernel_layers,
                     w=w, learnable_pe=learnable_pe,
+                    use_multi_head_filter=use_multi_head_filter, filter_head_dim=filter_head_dim,
+                    drop_raw_coords=drop_raw_coords, decay_type=decay_type,
+                    kernel_activation=kernel_activation, decay_init=decay_init, freq_init=freq_init,
+                    scale_init=scale_init, share_kernel_activation=share_kernel_activation,
+                    causal_kernel=causal_kernel,
                 ) for _ in range(n_filters)
             ])
 
@@ -301,10 +733,14 @@ class HyenaBlock(nn.Module):
 
                 y_fwd = v
                 for o in range(n_gate_pairs):
-                    y_fwd = fftconv2d(y_fwd * x_fwds[o], self.hyena_filters_fwd[o](H, W), D)
+                    y_fwd = fftconv2d(y_fwd * x_fwds[o], self.hyena_filters_fwd[o](H, W), D, causal=self.causal_kernel)
+                    if o < n_gate_pairs - 1:
+                        y_fwd = self.inter_gate_norm_fwd[o](y_fwd.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
                 y_bwd = v
                 for o in range(n_gate_pairs):
-                    y_bwd = fftconv2d(y_bwd * x_bwds[o], self.hyena_filters_bwd[o](H, W), D)
+                    y_bwd = fftconv2d(y_bwd * x_bwds[o], self.hyena_filters_bwd[o](H, W), D, causal=self.causal_kernel)
+                    if o < n_gate_pairs - 1:
+                        y_bwd = self.inter_gate_norm_bwd[o](y_bwd.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
 
                 if self.bi_fusion == 'concat':
                     cat_feat = torch.cat([y_fwd, y_bwd], dim=1)
@@ -322,7 +758,9 @@ class HyenaBlock(nn.Module):
 
                 y_fwd = v
                 for o in range(n_gate_pairs):
-                    y_fwd = fftconv2d(y_fwd * x_gates[o], self.hyena_filters_fwd[o](H, W), D)
+                    y_fwd = fftconv2d(y_fwd * x_gates[o], self.hyena_filters_fwd[o](H, W), D, causal=self.causal_kernel)
+                    if o < n_gate_pairs - 1:
+                        y_fwd = self.inter_gate_norm_fwd[o](y_fwd.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
                 y = y_fwd
 
             # x0 is the final gate -- gives the operator its non-linear character
@@ -337,12 +775,12 @@ class HyenaBlock(nn.Module):
             # kernel_order FFT conv passes chained without gates -- kernel_order=1 identical to before
             y_fwd = y
             for o in range(self.kernel_order):
-                y_fwd = fftconv2d(y_fwd, self.hyena_filters_fwd[o](H, W), D)
+                y_fwd = fftconv2d(y_fwd, self.hyena_filters_fwd[o](H, W), D, causal=self.causal_kernel)
 
             if self.bidirectional:
                 y_bwd = y
                 for o in range(self.kernel_order):
-                    y_bwd = fftconv2d(y_bwd, self.hyena_filters_bwd[o](H, W), D)
+                    y_bwd = fftconv2d(y_bwd, self.hyena_filters_bwd[o](H, W), D, causal=self.causal_kernel)
                 if self.bi_fusion == 'concat':
                     cat_feat = torch.cat([y_fwd, y_bwd], dim=1)
                     cat_feat = self.fuse_norm(cat_feat.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
@@ -354,8 +792,14 @@ class HyenaBlock(nn.Module):
 
             # y = F.gelu(y)  # optional GELU (commented out, marginal difference)
 
-        # additive residual: x = x + block(norm(x)), same as ViT wrapper
-        y = y + residual
+        if self.use_residual_concat:
+            # learned, per-channel-adaptive combination instead of a fixed 1:1 sum
+            cat_feat = torch.cat([y, residual], dim=1)
+            cat_feat = self.residual_norm(cat_feat.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            y = self.fuse_residual(cat_feat)
+        else:
+            # additive residual: x = x + block(norm(x)), same as ViT wrapper
+            y = y + residual
 
         # channel mixing FFN -- applied after residual, same pattern as S4ND/MambND/Hyena
         # prenorm -> expand -> GELU -> contract -> residual add
@@ -420,3 +864,1101 @@ class HyenaNeckConcatPE(nn.Module):
 
         # concat enriched features with original FPN features and fuse
         return self.fuse(torch.cat([y, x_orig], dim=1))
+
+
+class HyenaRepNCSPELAN4(nn.Module):
+    """
+    RepNCSPELAN4 with an added parallel HyenaBlock branch -- for placing Hyena
+    inside the FPN/PAN neck without losing RepNCSPELAN4's own local-refinement
+    capacity, unlike a flat Conv+HyenaBlock swap.
+
+    Motivation: a flat swap (Conv(1x1) + single HyenaBlock replacing the whole
+    RepNCSPELAN4) was measured at -2.1pt mAP@0.5:0.95 vs the Hyena-backbone-alone
+    baseline -- the worst result in the whole backbone/neck ablation series.
+    Comparing RepNCSPELAN4 (local CSP cascade, concat+fuse aggregation) against
+    Mamba-YOLO's VSSBlock/XSSBlock (local LSBlock + global SS2D, residual-add
+    aggregation) shows the flat swap is missing something both reference designs
+    share: combining more than one processed view of the input, not just
+    replacing local conv with a global op outright.
+
+    cv1/cv2/cv3/cv4 here are BYTE-IDENTICAL to RepNCSPELAN4 -- nothing removed.
+    cv_hyena is a new parallel branch reading y[1], the same raw split cv2
+    starts from, so the CNN cascade and the Hyena branch are two independent
+    views of identical information, not views built from different amounts of
+    it. use_channel_mix_ffn=True inside cv_hyena because the FFT long-conv is
+    per-channel/depthwise, same reason Mamba-YOLO needs RGBlock after SS2D.
+    Aggregation is concat + learned 1x1 fuse (cv4, widened) -- RepNCSPELAN4's
+    own native combination style, not Mamba's residual-add, since this extends
+    GELAN's existing architecture rather than introducing a new block family.
+
+    No LSBlock analog: HyenaBlock's kernel is generated jointly over (i,j), so
+    it never loses 2D locality the way flatten-based SS2D does -- nothing to
+    compensate for there.
+
+    To ablate: drop cv_hyena, remove it from the forward's concat list, and
+    shrink cv4 back to Conv(c3+2*c4, c2, 1, 1) to recover exact RepNCSPELAN4.
+
+    use_fuse_gate=False (default): cv4 is a single linear 1x1 conv over the
+    concat -- one static, content-independent recombination of all 5 streams,
+    same as RepNCSPELAN4's own cv4. use_fuse_gate=True adds a lightweight
+    content-adaptive gate (squeeze 1x1 conv -> SiLU -> excite 1x1 conv ->
+    sigmoid) applied to the concat before cv4, so the network can learn to
+    weight local-vs-global information per-channel instead of with one fixed
+    matrix. Deliberately NOT SE-style (no global-avg-pool): pooling would
+    collapse all spatial structure into one scalar per channel, applying the
+    same gate value at every position -- in tension with both HyenaBlock's own
+    internal gates (computed per-position via conv, never pooled) and the
+    native-2D premise itself (where local-vs-global should matter differs by
+    spatial position, e.g. edges vs. uniform regions -- a pooled gate can't
+    express that). This gate is a 1x1 conv, so it varies per spatial position,
+    computed from each position's own channel content. Cheap: ~2*C^2/16
+    params for C concat channels (~3.8% of the block's total), reduction 16.
+
+    hyena_sequential=False (default): cv_hyena reads y[1], the same raw split
+    cv2 starts from -- independent parallel view, as described above.
+    hyena_sequential=True: cv_hyena instead reads y[3] (cv3's output, after
+    BOTH local-refinement stages), so global mixing operates on already
+    locally-refined features rather than the raw split. Motivated directly by
+    Mamba-YOLO's own XSSBlock/VSSBlock, which is genuinely sequential --
+    confirmed from its forward(): `X1 = self.lsblock(input); ... self.ss2d(
+    self.norm(X1))` -- SS2D's input IS LSBlock's output, not the original
+    input. Note LSBlock itself is a single lightweight depthwise-conv+MLP
+    layer, much shallower than our cv2/cv3 cascade (up to 6 dense residual
+    blocks) -- the borrowed principle is the local-then-global ORDERING, not
+    equivalence in depth/design between LSBlock and cv2/cv3. When True,
+    cv_hyena is built at c4 width (matching y[3], not y[1] -- self.c and c4
+    happen to be equal in every config used so far, but are not guaranteed
+    equal in general, so the width is chosen explicitly, not assumed).
+    """
+    def __init__(self, c1, c2, c3, c4, c5=1, img_size=20, filter_order=16, bands=1,
+                 kernel_layers=3, bidirectional=True, w=1, use_pe=False, use_gate=True,
+                 bi_fusion='concat', use_d_skip=True, learnable_pe=False,
+                 kernel_order=1, gate_order=2, use_fuse_gate=False, gate_reduction=16,
+                 hyena_sequential=False, decay_type='isotropic', kernel_activation='sine',
+                 decay_init='zero', freq_init='uniform', scale_init=0.1, share_kernel_activation=True,
+                 use_dual_hyena=False, causal_kernel=True, hyena_residual='concat', hyena_depth=1):
+        super().__init__()
+        assert hyena_residual in ('concat', 'add'), hyena_residual
+        self.hyena_residual = hyena_residual
+        self.c = c3 // 2
+        self.cv1 = Conv(c1, c3, 1, 1)
+        self.cv2 = nn.Sequential(RepNCSP(c3 // 2, c4, c5), Conv(c4, c4, 3, 1))
+        self.cv3 = nn.Sequential(RepNCSP(c4, c4, c5), Conv(c4, c4, 3, 1))
+        self.hyena_sequential = hyena_sequential
+        hyena_c1 = c4 if hyena_sequential else self.c
+
+        def _make_hyena_block():
+            return HyenaBlock(
+                c1=hyena_c1, img_size=img_size, filter_order=filter_order, bands=bands,
+                kernel_layers=kernel_layers, bidirectional=bidirectional, w=w,
+                use_pe=use_pe, use_gate=use_gate, bi_fusion=bi_fusion,
+                use_d_skip=use_d_skip, learnable_pe=learnable_pe,
+                use_channel_mix_ffn=True, kernel_order=kernel_order, gate_order=gate_order,
+                decay_type=decay_type, kernel_activation=kernel_activation,
+                decay_init=decay_init, freq_init=freq_init, scale_init=scale_init,
+                share_kernel_activation=share_kernel_activation,
+                causal_kernel=causal_kernel,
+            )
+
+        # hyena_depth=1 (default): cv_hyena is a single HyenaBlock, byte-identical to
+        # previous behavior. hyena_depth>1: cv_hyena becomes hyena_depth INDEPENDENT
+        # HyenaBlock instances chained via plain nn.Sequential -- same mechanism already
+        # validated for backbone depth (gelan-s-hyena-structinit-noncausal-stack1131.yaml),
+        # each block keeping its own internal residual. Unlike bumping the yaml's own
+        # repeat count `n` at this module's position (which would repeat cv1-cv4, the CNN
+        # cascade, right along with cv_hyena), this only adds depth to the Hyena branch --
+        # the CNN cascade stays a single instance, isolating Hyena depth as the one
+        # variable under test.
+        self.hyena_depth = hyena_depth
+        self.cv_hyena = (_make_hyena_block() if hyena_depth == 1
+                          else nn.Sequential(*(_make_hyena_block() for _ in range(hyena_depth))))
+        # use_dual_hyena=False (default): Hyena branch contributes ONE depth (cv_hyena) to
+        # the final concat, base behavior unchanged.
+        # use_dual_hyena=True: a second, independent HyenaBlock (cv_hyena2) processes
+        # cv_hyena's own output, contributing a SECOND depth -- mirrors how the CNN branch
+        # already runs cv3 on top of cv2's output (two depths, not one), addressing the
+        # structural depth-asymmetry between the two branches. cv_hyena2 shares the same
+        # c1 (HyenaBlock is channel-preserving, (B,C,H,W)->(B,C,H,W)) and the same
+        # hyperparameters as cv_hyena, so this isolates "does a second depth help" without
+        # also changing any other setting for the second block.
+        self.use_dual_hyena = use_dual_hyena
+        if use_dual_hyena:
+            self.cv_hyena2 = HyenaBlock(
+                c1=hyena_c1, img_size=img_size, filter_order=filter_order, bands=bands,
+                kernel_layers=kernel_layers, bidirectional=bidirectional, w=w,
+                use_pe=use_pe, use_gate=use_gate, bi_fusion=bi_fusion,
+                use_d_skip=use_d_skip, learnable_pe=learnable_pe,
+                use_channel_mix_ffn=True, kernel_order=kernel_order, gate_order=gate_order,
+                decay_type=decay_type, kernel_activation=kernel_activation,
+                decay_init=decay_init, freq_init=freq_init, scale_init=scale_init,
+                share_kernel_activation=share_kernel_activation,
+                causal_kernel=causal_kernel,
+            )
+        # 'concat' (ELAN convention): Hyena output is appended as an extra stream and cv4
+        # widens to absorb it. 'add' (Mamba VSSBlock convention): the Hyena output REPLACES
+        # the stream it read, so the concat keeps stock RepNCSPELAN4's width c3+2*c4.
+        # Replacement, not `y[i] + h`, is what makes 'add' the additive residual: HyenaBlock
+        # already ends in `y = y + residual`, so its output IS input + op(norm(input)) --
+        # exactly VSSBlock's `x = input + drop_path(op(norm(X1)))`. Adding again would
+        # double the identity path (2*input + op(...)) and rescale the branch.
+        if hyena_residual == 'add':
+            concat_ch = c3 + 2 * c4
+        else:
+            concat_ch = c3 + 2 * c4 + hyena_c1 + (hyena_c1 if use_dual_hyena else 0)
+        self.use_fuse_gate = use_fuse_gate
+        if use_fuse_gate:
+            r = max(concat_ch // gate_reduction, 1)
+            self.fuse_gate = nn.Sequential(
+                nn.Conv2d(concat_ch, r, kernel_size=1),
+                nn.SiLU(),
+                nn.Conv2d(r, concat_ch, kernel_size=1),
+                nn.Sigmoid(),
+            )
+        self.cv4 = Conv(concat_ch, c2, 1, 1)
+
+    def forward(self, x):
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in [self.cv2, self.cv3])
+        idx = 3 if self.hyena_sequential else 1
+        h = self.cv_hyena(y[idx])
+        if self.use_dual_hyena:
+            h2 = self.cv_hyena2(h)
+        if self.hyena_residual == 'add':
+            # in-place replacement == additive residual (see concat_ch comment above)
+            y[idx] = h2 if self.use_dual_hyena else h
+        else:
+            y.append(h)
+            if self.use_dual_hyena:
+                y.append(h2)
+        cat = torch.cat(y, 1)
+        if self.use_fuse_gate:
+            cat = cat * self.fuse_gate(cat)
+        return self.cv4(cat)
+
+
+class HyenaELAN1(nn.Module):
+    """
+    ELAN1 with an added parallel HyenaBlock branch -- the exact analogue of
+    HyenaRepNCSPELAN4, applied to ELAN1 instead of RepNCSPELAN4.
+
+    ELAN1 and RepNCSPELAN4 share an identical aggregation topology (cv1 1x1 ->
+    chunk in 2 -> cv2 -> cv3 -> concat all four streams -> cv4 1x1); they differ
+    only in what sits in the cv2/cv3 branches -- plain 3x3 Convs here vs. RepNCSP
+    bottleneck cascades there (2 spatial convs vs. 14). So the Hyena integration
+    is identical: cv_hyena reads y[1], the same raw split cv2 starts from, and is
+    appended as a fifth stream into the concat, with cv4 widened to match.
+
+    Exists so the backbone can be hybridised position-for-position against stock
+    gelan-s (which uses ELAN1 at P2 and RepNCSPELAN4 at P3/P4/P5) while keeping
+    Hyena present at EVERY stage it currently occupies. Without it, hybridising
+    the backbone would bundle two changes at once -- restoring the CNN branch AND
+    removing Hyena from P2 -- instead of the single intended change.
+
+    cv1/cv2/cv3/cv4 are byte-identical to ELAN1 apart from cv4's widened input.
+    To ablate: drop cv_hyena, remove it from the concat, shrink cv4 back to
+    Conv(c3 + 2*c4, c2, 1, 1) to recover exact ELAN1.
+    """
+    def __init__(self, c1, c2, c3, c4, img_size=20, filter_order=16, bands=1,
+                 kernel_layers=3, bidirectional=True, w=1, use_pe=False, use_gate=True,
+                 bi_fusion='concat', use_d_skip=True, learnable_pe=False,
+                 kernel_order=1, gate_order=2, use_fuse_gate=False, gate_reduction=16,
+                 hyena_sequential=False, decay_type='isotropic', kernel_activation='sine',
+                 decay_init='zero', freq_init='uniform', scale_init=0.1,
+                 share_kernel_activation=True, causal_kernel=True, hyena_residual='concat'):
+        super().__init__()
+        assert hyena_residual in ('concat', 'add'), hyena_residual
+        self.hyena_residual = hyena_residual
+        self.c = c3 // 2
+        self.cv1 = Conv(c1, c3, 1, 1)
+        self.cv2 = Conv(c3 // 2, c4, 3, 1)
+        self.cv3 = Conv(c4, c4, 3, 1)
+        self.hyena_sequential = hyena_sequential
+        hyena_c1 = c4 if hyena_sequential else self.c
+        self.cv_hyena = HyenaBlock(
+            c1=hyena_c1, img_size=img_size, filter_order=filter_order, bands=bands,
+            kernel_layers=kernel_layers, bidirectional=bidirectional, w=w,
+            use_pe=use_pe, use_gate=use_gate, bi_fusion=bi_fusion,
+            use_d_skip=use_d_skip, learnable_pe=learnable_pe,
+            use_channel_mix_ffn=True, kernel_order=kernel_order, gate_order=gate_order,
+            decay_type=decay_type, kernel_activation=kernel_activation,
+            decay_init=decay_init, freq_init=freq_init, scale_init=scale_init,
+            share_kernel_activation=share_kernel_activation,
+            causal_kernel=causal_kernel,
+        )
+        # see HyenaRepNCSPELAN4 for why 'add' replaces the stream rather than summing onto it
+        concat_ch = (c3 + 2 * c4) if hyena_residual == 'add' else (c3 + 2 * c4 + hyena_c1)
+        self.use_fuse_gate = use_fuse_gate
+        if use_fuse_gate:
+            r = max(concat_ch // gate_reduction, 1)
+            self.fuse_gate = nn.Sequential(
+                nn.Conv2d(concat_ch, r, kernel_size=1),
+                nn.SiLU(),
+                nn.Conv2d(r, concat_ch, kernel_size=1),
+                nn.Sigmoid(),
+            )
+        self.cv4 = Conv(concat_ch, c2, 1, 1)
+
+    def forward(self, x):
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in [self.cv2, self.cv3])
+        idx = 3 if self.hyena_sequential else 1
+        h = self.cv_hyena(y[idx])
+        if self.hyena_residual == 'add':
+            y[idx] = h
+        else:
+            y.append(h)
+        cat = torch.cat(y, 1)
+        if self.use_fuse_gate:
+            cat = cat * self.fuse_gate(cat)
+        return self.cv4(cat)
+
+
+class CNNRepNCSPELAN4(nn.Module):
+    """
+    Passenger-check control for HyenaRepNCSPELAN4 (hyena_residual='add' only).
+
+    cv1/cv2/cv3/cv4 are BYTE-IDENTICAL to stock RepNCSPELAN4 -- nothing
+    widened, nothing removed. cv_hyena's exact slot is instead filled by
+    cv_replace = RepNCSP(c, c, n=1, e, shortcut=False), a plain local-conv
+    block, wrapped in exactly ONE outer residual (y[1] + cv_replace(y[1])) --
+    shortcut=False disables RepNBottleneck's own internal skips so this is
+    the ONLY residual in the branch, matching HyenaBlock's residual COUNT
+    (one), not just its presence. n is fixed at 1 across every site (P2-P5),
+    matching HyenaBlock's own kernel_order=1 uniformity -- capacity varies by
+    width (e) alone at both, not by composition depth, so cv_replace is one
+    consistent recipe scaled per site rather than a different recipe at each.
+
+    No prenorm, deliberately, not by omission: HyenaBlock's prenorm exists
+    because fftconv2d has zero internal normalization of its own and needs
+    explicit renormalization to stay well-behaved. RepNCSP's Convs already
+    normalize (BatchNorm) at every layer -- the native GELAN convention, used
+    identically in ELAN1/RepNCSPELAN4/SPPELAN, none of which prenorm before
+    their branches either. Both cv_hyena and cv_replace receive the exact
+    same y[1], itself already BN+SiLU'd via cv1 one step earlier, so input
+    normalization state is identical going in; adding a prenorm here would
+    import a Transformer/SSM convention this architecture never otherwise
+    uses, to fix a need cv_replace's own dense, BN-saturated convs don't have.
+
+    No second FFN sublayer: HyenaBlock needs channel_mix_ffn because its core
+    op (fftconv2d) is per-channel/depthwise -- it cannot cross-mix channels on
+    its own, so channel_mix_ffn is what lets the block combine channels after
+    the spatial pass (same reason Mamba-YOLO's SS2D needs RGBlock right
+    after it). RepNCSP has no such gap -- dense throughout, already
+    channel-mixes at every layer, same as cv2/cv3 (the ORIGINAL CNN branch,
+    untouched here) which never got a separate FFN sublayer either.
+
+    fuse_gate (if enabled) is unchanged from HyenaRepNCSPELAN4 -- it gates the
+    merged concat regardless of what produced each stream, so it isn't
+    Hyena-specific and stays identical across both arms.
+
+    e_replace (RepNCSP's hidden-width ratio) is the only lever used to hit
+    each site's matched param budget -- solved per-shape (P2/P3/P4/P5)
+    against that site's own cv_hyena cost (NOT cv_hyena+fuse_gate -- fuse_gate
+    is a real, separate, identically-constructed module in both arms, so its
+    cost is already matched by construction and must not also be folded into
+    cv_replace's own target).
+    """
+    def __init__(self, c1, c2, c3, c4, c5=1, n_replace=1, e_replace=0.5,
+                 use_fuse_gate=False, gate_reduction=16, residual='replace', native_skip=False):
+        super().__init__()
+        # residual='replace' (default, original behavior): the branch replaces y[1] in place.
+        # residual='concat': the branch output is appended as an EXTRA stream and cv4 widens by
+        # self.c, i.e. the same topology as HyenaRepNCSPELAN4(hyena_residual='concat').
+        assert residual in ('replace', 'concat'), residual
+        self.residual = residual
+        self.c = c3 // 2
+        self.cv1 = Conv(c1, c3, 1, 1)
+        self.cv2 = nn.Sequential(RepNCSP(c3 // 2, c4, c5), Conv(c4, c4, 3, 1))
+        self.cv3 = nn.Sequential(RepNCSP(c4, c4, c5), Conv(c4, c4, 3, 1))
+        # native_skip=False (default, original behaviour): inner bottleneck skip OFF + one outer skip around
+        # the whole branch. native_skip=True: GELAN's own convention -- inner bottleneck skips ON, no outer skip.
+        self.native_skip = native_skip
+        self.cv_replace = RepNCSP(self.c, self.c, n_replace, shortcut=native_skip, e=e_replace)
+        concat_ch = c3 + 2 * c4 + (self.c if residual == 'concat' else 0)
+        self.use_fuse_gate = use_fuse_gate
+        if use_fuse_gate:
+            r = max(concat_ch // gate_reduction, 1)
+            self.fuse_gate = nn.Sequential(
+                nn.Conv2d(concat_ch, r, kernel_size=1),
+                nn.SiLU(),
+                nn.Conv2d(r, concat_ch, kernel_size=1),
+                nn.Sigmoid(),
+            )
+        self.cv4 = Conv(concat_ch, c2, 1, 1)
+
+    def forward(self, x):
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in [self.cv2, self.cv3])
+        h = self.cv_replace(y[1]) if self.native_skip else y[1] + self.cv_replace(y[1])
+        if self.residual == 'concat':
+            y.append(h)
+        else:
+            y[1] = h
+        cat = torch.cat(y, 1)
+        if self.use_fuse_gate:
+            cat = cat * self.fuse_gate(cat)
+        return self.cv4(cat)
+
+
+class CNNELAN1(nn.Module):
+    """ELAN1 analogue of CNNRepNCSPELAN4 -- see that class's docstring for the
+    full rationale (residual convention, no second FFN, fuse_gate unchanged)."""
+    def __init__(self, c1, c2, c3, c4, n_replace=1, e_replace=0.5,
+                 use_fuse_gate=False, gate_reduction=16, residual='replace', native_skip=False):
+        super().__init__()
+        assert residual in ('replace', 'concat'), residual
+        self.residual = residual
+        self.c = c3 // 2
+        self.cv1 = Conv(c1, c3, 1, 1)
+        self.cv2 = Conv(c3 // 2, c4, 3, 1)
+        self.cv3 = Conv(c4, c4, 3, 1)
+        # native_skip=False (default, original behaviour): inner bottleneck skip OFF + one outer skip around
+        # the whole branch. native_skip=True: GELAN's own convention -- inner bottleneck skips ON, no outer skip.
+        self.native_skip = native_skip
+        self.cv_replace = RepNCSP(self.c, self.c, n_replace, shortcut=native_skip, e=e_replace)
+        concat_ch = c3 + 2 * c4 + (self.c if residual == 'concat' else 0)
+        self.use_fuse_gate = use_fuse_gate
+        if use_fuse_gate:
+            r = max(concat_ch // gate_reduction, 1)
+            self.fuse_gate = nn.Sequential(
+                nn.Conv2d(concat_ch, r, kernel_size=1),
+                nn.SiLU(),
+                nn.Conv2d(r, concat_ch, kernel_size=1),
+                nn.Sigmoid(),
+            )
+        self.cv4 = Conv(concat_ch, c2, 1, 1)
+
+    def forward(self, x):
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in [self.cv2, self.cv3])
+        h = self.cv_replace(y[1]) if self.native_skip else y[1] + self.cv_replace(y[1])
+        if self.residual == 'concat':
+            y.append(h)
+        else:
+            y[1] = h
+        cat = torch.cat(y, 1)
+        if self.use_fuse_gate:
+            cat = cat * self.fuse_gate(cat)
+        return self.cv4(cat)
+
+
+class HyenaNeckBlock(nn.Module):
+    """
+    Single-path neck block: channel projection + bare HyenaBlock, no CNN branch,
+    no ELAN chunk/cascade/concat topology at all -- the neck analogue of the
+    already-validated single-path Hyena backbone (bare HyenaBlock per stage).
+
+    Mirrors Mamba-YOLO's XSSBlock.in_proj + core pattern: XSSBlock projects
+    (1x1 Conv + BN + SiLU, or Identity if channels already match) before its
+    SS2D core, since SS2D itself has no channel-changing capability. HyenaBlock
+    is the same -- c1-in, c1-out, no c2 -- so the same projection is needed here
+    once the ELAN CNN cascade (which used to absorb this job for free via cv1)
+    is removed.
+
+    use_channel_mix_ffn=True always: with no CNN cascade left to mix channels
+    at this site at all, the FFT long-conv's own per-channel/depthwise nature
+    needs the block's internal channel-mix FFN even more than in the dual-path
+    neck (HyenaRepNCSPELAN4), which sets this for the same reason.
+    """
+    def __init__(self, c1, c2, img_size=20, filter_order=16, bands=1, kernel_layers=1,
+                 bidirectional=True, w=1, use_pe=False, use_gate=True, bi_fusion='concat',
+                 use_d_skip=False, learnable_pe=False, kernel_order=1, gate_order=2,
+                 decay_type='isotropic', kernel_activation='sine', decay_init='zero',
+                 freq_init='uniform', scale_init=0.1, share_kernel_activation=True,
+                 causal_kernel=True):
+        super().__init__()
+        self.proj = nn.Identity() if c1 == c2 else nn.Sequential(
+            nn.Conv2d(c1, c2, kernel_size=1, bias=False),
+            nn.BatchNorm2d(c2),
+            nn.SiLU(),
+        )
+        self.hyena = HyenaBlock(
+            c1=c2, img_size=img_size, filter_order=filter_order, bands=bands,
+            kernel_layers=kernel_layers, bidirectional=bidirectional, w=w,
+            use_pe=use_pe, use_gate=use_gate, bi_fusion=bi_fusion,
+            use_d_skip=use_d_skip, learnable_pe=learnable_pe,
+            use_channel_mix_ffn=True, kernel_order=kernel_order, gate_order=gate_order,
+            decay_type=decay_type, kernel_activation=kernel_activation,
+            decay_init=decay_init, freq_init=freq_init, scale_init=scale_init,
+            share_kernel_activation=share_kernel_activation, causal_kernel=causal_kernel,
+        )
+
+    def forward(self, x):
+        return self.hyena(self.proj(x))
+
+
+class LocalMix(nn.Module):
+    """
+    Depthwise 3x3 -> BN -> 1x1 -> GELU -> 1x1, own residual. Direct port of
+    Mamba-YOLO's LSBlock (mamba_yolo.py), used the same way here: a cheap local
+    conv pre-mixer placed before the global operator (HyenaBlock here, SS2D
+    there), giving it a locally-refined view instead of the raw projected input.
+    """
+    def __init__(self, c, drop=0.):
+        super().__init__()
+        self.fc1 = nn.Conv2d(c, c, kernel_size=3, padding=1, groups=c)
+        self.norm = nn.BatchNorm2d(c)
+        self.fc2 = nn.Conv2d(c, c, kernel_size=1)
+        self.act = nn.GELU()
+        self.fc3 = nn.Conv2d(c, c, kernel_size=1)
+        self.drop = nn.Dropout(drop)
+
+    def forward(self, x):
+        y = self.fc1(x)
+        y = self.norm(y)
+        y = self.fc2(y)
+        y = self.act(y)
+        y = self.fc3(y)
+        return x + self.drop(y)
+
+
+class HyenaNeckBlockV2(nn.Module):
+    """
+    HyenaNeckBlock + a LocalMix pre-mixer in front of HyenaBlock -- closer to
+    Mamba-YOLO's XSSBlock (proj -> LSBlock -> SS2D) than the plain HyenaNeckBlock
+    (proj -> HyenaBlock, no local-conv stage at all).
+
+    Residual topology deliberately differs from XSSBlock's, by choice, not
+    oversight: XSSBlock wraps LSBlock+SS2D in ONE shared outer residual (SS2D's
+    skip returns to the pre-LSBlock tensor, so LSBlock's own residual only
+    shapes SS2D's input, it has no separate additive path of its own to the
+    output). Here, LocalMix and HyenaBlock each keep their OWN independent
+    residual, stacked in series. Chosen because a shared/nested residual scope
+    is exactly the failure mode already found in this project's gate_order=4
+    experiment (cycles inside one shared residual scope, no per-cycle residual,
+    measured to collapse one block's branch/residual ratio from 0.209 to 0.086)
+    -- two independent residuals avoids that, at no cost to HyenaBlock, which
+    stays completely unmodified either way.
+    """
+    def __init__(self, c1, c2, img_size=20, filter_order=16, bands=1, kernel_layers=1,
+                 bidirectional=True, w=1, use_pe=False, use_gate=True, bi_fusion='concat',
+                 use_d_skip=False, learnable_pe=False, kernel_order=1, gate_order=2,
+                 decay_type='isotropic', kernel_activation='sine', decay_init='zero',
+                 freq_init='uniform', scale_init=0.1, share_kernel_activation=True,
+                 causal_kernel=True):
+        super().__init__()
+        self.proj = nn.Identity() if c1 == c2 else nn.Sequential(
+            nn.Conv2d(c1, c2, kernel_size=1, bias=False),
+            nn.BatchNorm2d(c2),
+            nn.SiLU(),
+        )
+        self.local_mix = LocalMix(c2)
+        self.hyena = HyenaBlock(
+            c1=c2, img_size=img_size, filter_order=filter_order, bands=bands,
+            kernel_layers=kernel_layers, bidirectional=bidirectional, w=w,
+            use_pe=use_pe, use_gate=use_gate, bi_fusion=bi_fusion,
+            use_d_skip=use_d_skip, learnable_pe=learnable_pe,
+            use_channel_mix_ffn=True, kernel_order=kernel_order, gate_order=gate_order,
+            decay_type=decay_type, kernel_activation=kernel_activation,
+            decay_init=decay_init, freq_init=freq_init, scale_init=scale_init,
+            share_kernel_activation=share_kernel_activation, causal_kernel=causal_kernel,
+        )
+
+    def forward(self, x):
+        x = self.proj(x)
+        x = self.local_mix(x)
+        return self.hyena(x)
+
+
+import sys as _sys
+from pathlib import Path as _Path
+_HYENAND_DIR = _Path(__file__).parent / 'hyenand' / 'pytorch-image-models'
+if str(_HYENAND_DIR) not in _sys.path:
+    _sys.path.insert(0, str(_HYENAND_DIR))
+from timm.models.layers import HyenaOperator2d, Mlp as _TimmMlp
+from timm.models.layers.hyena2d import HyenaFilter2d as _RefHyenaFilter2d
+
+
+def _protect_reference_kernel_fp32(cls):
+    """Run the reference HyenaND kernel generator (HyenaFilter2d.filter2d: positional features -> sine-MLP -> exponential
+    decay) with autocast disabled, i.e. in float32, exactly as Hyena2DFilter.forward does for our own operator. The
+    reference operator's FFT convolution already casts to float32 by itself; this covers the other half. Applied from
+    here (class level, idempotent) so the reference code itself is not edited, and only the reference operator is
+    affected. With autocast off (fp32 training, evaluation) it is a no-op: bit-identical output."""
+    if getattr(cls.filter2d, '_fp32_wrapped', False):
+        return
+    _orig = cls.filter2d
+
+    def filter2d(self, L, *args, **kwargs):
+        with torch.autocast(device_type=next(self.parameters()).device.type, enabled=False):
+            return _orig(self, L, *args, **kwargs)
+
+    filter2d._fp32_wrapped = True
+    filter2d._orig = _orig
+    cls.filter2d = filter2d
+
+
+_protect_reference_kernel_fp32(_RefHyenaFilter2d)
+
+
+class HyenaNDBlock(nn.Module):
+    """
+    Drop-in replacement for HyenaBlock using the REFERENCE HyenaOperator2d
+    (models/hyenand/.../timm/models/layers/hyena2d.py) as-is, not our own
+    modified operator -- for a single-variable "same architecture, swap the
+    operator" comparison against HyenaND's own reference implementation.
+
+    Defaults (order=2, filter_order=64) are HyenaND's own real run defaults,
+    confirmed directly from main.py's argparse (--hyena_order default=2,
+    --hyena_filter_order default=64), not guessed -- they happen to already
+    match HyenaOperator2d's own __init__ defaults too. window_mode and
+    direct_paramtrization left at their class (and main.py argparse)
+    defaults: 'standard' and False -- neither is overridden in HyenaND's own
+    README example commands, so the bare default genuinely is their real
+    usage for these two.
+
+    directional_mode and hyena2d_filter are NOT left at their bare code
+    defaults ('standard' and False). HyenaND's own README has two real
+    example commands, and BOTH explicitly pass --directional_mode seq
+    --hyena2d_filter -- so the bare defaults are code fallbacks, not how they
+    actually document running their model:
+      - directional_mode='standard' is genuinely single-directional
+        (confirmed directly from HyenaOperator2d.forward: none of its
+        directional branches fire for 'standard'). 'seq' flips the tensor
+        along both spatial axes between the first and second pass of the
+        gated recurrence loop (engages when order > 1, which order=2
+        satisfies).
+      - hyena2d_filter=False uses a single 1D-style decay-rate array
+        (ExponentialModulation) applied against a scalar distance -- the
+        same "1D convention inherited into 2D" issue this project's own
+        causal_kernel bug was. hyena2d_filter=True uses separate per-axis
+        Xdeltas/Ydeltas decay rates combined via outer product into a
+        genuinely 2D decay window (confirmed directly from
+        ExponentialModulation.forward).
+    Both defaulted here to match their own documented usage exactly
+    (directional_mode='seq', hyena2d_filter=True); the bare code defaults
+    remain available for anyone who wants that comparison point instead.
+
+    Wrapped exactly the way HyenaND's own reference Block class deploys this
+    operator (vision_transformer.py, confirmed directly from Block.forward):
+        x = x_skip + drop_path(attn(norm1(x)))
+        x = x + drop_path(mlp(norm2(x)))
+    i.e. prenorm -> operator -> residual, THEN a second prenorm -> MLP ->
+    residual sublayer using their own timm Mlp class at mlp_ratio=4 (Block's
+    own default) -- not something we invented, this is how they always use it.
+
+    HyenaOperator2d's native convention is channels-last ("B, H, W, C" per its
+    own forward docstring) -- permuted in/out at the boundary since the rest of
+    this architecture is channels-first throughout.
+
+    img_size (passed as their l_max) must exactly equal the real feature-map
+    size at this position -- HyenaOperator2d asserts l1 == l2 == self.l_max
+    internally, no tolerance for mismatch.
+    """
+    def __init__(self, c1, img_size, order=2, filter_order=64, mlp_ratio=4.0,
+                 directional_mode='seq', hyena2d_filter=True):
+        super().__init__()
+        self.img_size = img_size
+        self.norm1 = nn.LayerNorm(c1)
+        self.op = HyenaOperator2d(d_model=c1, l_max=img_size, order=order, filter_order=filter_order,
+                                   directional_mode=directional_mode, hyena2d_filter=hyena2d_filter)
+        self.norm2 = nn.LayerNorm(c1)
+        self.mlp = _TimmMlp(in_features=c1, hidden_features=int(c1 * mlp_ratio))
+
+    def forward(self, x):
+        # HyenaOperator2d asserts H == W == img_size exactly (unlike our own HyenaBlock,
+        # which tolerates any size). Real training inputs (640x640) hit the correct size
+        # at every site by construction -- this only guards yolo.py's internal stride-probe
+        # forward pass, which uses a synthetic 256x256 dummy input regardless of the real
+        # training resolution, so e.g. P2 sees 64x64 there instead of the real 160x160.
+        # Interpolate to img_size and back so that probe survives; a no-op whenever the
+        # input already matches (i.e. always, during real training).
+        H, W = x.shape[-2], x.shape[-1]
+        resize = (H != self.img_size) or (W != self.img_size)
+        if resize:
+            x = F.interpolate(x, size=(self.img_size, self.img_size), mode='bilinear', align_corners=False)
+        u = x.permute(0, 2, 3, 1)          # (B,C,H,W) -> (B,H,W,C)
+        u = u + self.op(self.norm1(u))
+        u = u + self.mlp(self.norm2(u))
+        y = u.permute(0, 3, 1, 2)          # back to (B,C,H,W)
+        if resize:
+            y = F.interpolate(y, size=(H, W), mode='bilinear', align_corners=False)
+        return y
+
+
+class HyenaNDRepNCSPELAN4(nn.Module):
+    """
+    HyenaRepNCSPELAN4 with cv_hyena replaced by HyenaNDBlock (the reference
+    HyenaOperator2d, as-is) instead of our own HyenaBlock. cv1-cv4 (the CNN
+    cascade), the concat+fuse aggregation, hyena_sequential and hyena_residual
+    are all byte-identical to HyenaRepNCSPELAN4 -- the operator inside
+    cv_hyena is the ONLY thing that changes, isolating it as a single variable.
+    """
+    def __init__(self, c1, c2, c3, c4, c5=1, img_size=20, order=2, filter_order=64,
+                 mlp_ratio=4.0, hyena_sequential=False, use_fuse_gate=False,
+                 gate_reduction=16, hyena_residual='concat'):
+        super().__init__()
+        assert hyena_residual in ('concat', 'add'), hyena_residual
+        self.hyena_residual = hyena_residual
+        self.c = c3 // 2
+        self.cv1 = Conv(c1, c3, 1, 1)
+        self.cv2 = nn.Sequential(RepNCSP(c3 // 2, c4, c5), Conv(c4, c4, 3, 1))
+        self.cv3 = nn.Sequential(RepNCSP(c4, c4, c5), Conv(c4, c4, 3, 1))
+        self.hyena_sequential = hyena_sequential
+        hyena_c1 = c4 if hyena_sequential else self.c
+        self.cv_hyena = HyenaNDBlock(c1=hyena_c1, img_size=img_size, order=order,
+                                      filter_order=filter_order, mlp_ratio=mlp_ratio)
+        if hyena_residual == 'add':
+            concat_ch = c3 + 2 * c4
+        else:
+            concat_ch = c3 + 2 * c4 + hyena_c1
+        self.use_fuse_gate = use_fuse_gate
+        if use_fuse_gate:
+            r = max(concat_ch // gate_reduction, 1)
+            self.fuse_gate = nn.Sequential(
+                nn.Conv2d(concat_ch, r, kernel_size=1),
+                nn.SiLU(),
+                nn.Conv2d(r, concat_ch, kernel_size=1),
+                nn.Sigmoid(),
+            )
+        self.cv4 = Conv(concat_ch, c2, 1, 1)
+
+    def forward(self, x):
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in [self.cv2, self.cv3])
+        idx = 3 if self.hyena_sequential else 1
+        h = self.cv_hyena(y[idx])
+        if self.hyena_residual == 'add':
+            y[idx] = h
+        else:
+            y.append(h)
+        cat = torch.cat(y, 1)
+        if self.use_fuse_gate:
+            cat = cat * self.fuse_gate(cat)
+        return self.cv4(cat)
+
+
+class HyenaNDELAN1(nn.Module):
+    """ELAN1 analogue of HyenaNDRepNCSPELAN4 -- see that class's docstring.
+    cv2/cv3 are plain 3x3 Convs (ELAN1's own branches) instead of RepNCSP
+    cascades, matching how HyenaELAN1 relates to HyenaRepNCSPELAN4."""
+    def __init__(self, c1, c2, c3, c4, img_size=20, order=2, filter_order=64,
+                 mlp_ratio=4.0, hyena_sequential=False, use_fuse_gate=False,
+                 gate_reduction=16, hyena_residual='concat'):
+        super().__init__()
+        assert hyena_residual in ('concat', 'add'), hyena_residual
+        self.hyena_residual = hyena_residual
+        self.c = c3 // 2
+        self.cv1 = Conv(c1, c3, 1, 1)
+        self.cv2 = Conv(c3 // 2, c4, 3, 1)
+        self.cv3 = Conv(c4, c4, 3, 1)
+        self.hyena_sequential = hyena_sequential
+        hyena_c1 = c4 if hyena_sequential else self.c
+        self.cv_hyena = HyenaNDBlock(c1=hyena_c1, img_size=img_size, order=order,
+                                      filter_order=filter_order, mlp_ratio=mlp_ratio)
+        if hyena_residual == 'add':
+            concat_ch = c3 + 2 * c4
+        else:
+            concat_ch = c3 + 2 * c4 + hyena_c1
+        self.use_fuse_gate = use_fuse_gate
+        if use_fuse_gate:
+            r = max(concat_ch // gate_reduction, 1)
+            self.fuse_gate = nn.Sequential(
+                nn.Conv2d(concat_ch, r, kernel_size=1),
+                nn.SiLU(),
+                nn.Conv2d(r, concat_ch, kernel_size=1),
+                nn.Sigmoid(),
+            )
+        self.cv4 = Conv(concat_ch, c2, 1, 1)
+
+    def forward(self, x):
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in [self.cv2, self.cv3])
+        idx = 3 if self.hyena_sequential else 1
+        h = self.cv_hyena(y[idx])
+        if self.hyena_residual == 'add':
+            y[idx] = h
+        else:
+            y.append(h)
+        cat = torch.cat(y, 1)
+        if self.use_fuse_gate:
+            cat = cat * self.fuse_gate(cat)
+        return self.cv4(cat)
+
+
+_NVSUBQ_DIR = _Path(__file__).parent / 'nvsubquadratic'
+
+
+class NVHyenaBlock(nn.Module):
+    """
+    Drop-in replacement for HyenaBlock using the nvSubquadratic HyenaND operator (Wessels et al., arXiv 2607.19378,
+    vendored in models/nvsubquadratic -- see VENDORED.md), not our own operator -- for a single-variable "same
+    architecture, swap the operator" comparison, as HyenaNDBlock does for Zimerman & Wolf's operator.
+
+    Static variant: no input-dependent kernel (their FiLM/register conditioning needs a class-token/register layout
+    a conv feature map does not have). Operator settings are their own image (ViT-5-Small) settings, read from
+    examples/vit5_imagenet/v5 (hyena_gap_gaussian_pretrain.py, the config behind their patch-size sweep): SIREN
+    kernel (hidden 32, 3 layers, embedding 32, omega_0 10), learnable Gaussian window (window='gaussian'; their
+    identical no-window config is window='identity'), double-grid zero-padded linear convolution, depthwise 3x3 short conv, SiLU/Sigmoid
+    gates, L2 norm on Q/K, RMSNorm inside. FFT convs upcast to float32 internally, so AMP is safe.
+
+    Wrapped the way their ViT-5 residual block deploys it (RMSNorm -> QKV mixer -> LayerScale -> residual, then
+    RMSNorm -> 4x GELU MLP without bias -> LayerScale -> residual; LayerScale init 1e-4), minus the ViT-only parts
+    (class token, registers, stochastic depth). Channels-last inside, permuted at the boundary.
+
+    The vendored package is imported lazily here so no other config depends on it.
+    """
+    def __init__(self, c1, img_size, mlp_ratio=4.0, layer_scale_init=1e-4, kernel_hidden=32, kernel_layers=3,
+                 kernel_emb=32, omega_0=10.0, window='gaussian'):
+        super().__init__()
+        assert window in ('gaussian', 'identity'), window
+        if str(_NVSUBQ_DIR) not in _sys.path:
+            _sys.path.insert(0, str(_NVSUBQ_DIR))
+        from nvsubquadratic.lazy_config import LazyConfig, instantiate
+        from nvsubquadratic.modules.ckconv_nd import CKConvND
+        from nvsubquadratic.modules.hyena_nd import Hyena
+        from nvsubquadratic.modules.kernels_nd import SIRENKernelND
+        from nvsubquadratic.modules.masks_nd import GaussianModulationND
+        from nvsubquadratic.modules.layer_scale import LayerScale
+        from nvsubquadratic.modules.mlp import MLP
+        from nvsubquadratic.modules.rms_norm import RMSNorm
+        from nvsubquadratic.modules.sequence_mixer import QKVSequenceMixer
+        from nvsubquadratic.utils.init import trunc_normal_init_factory
+        from nvsubquadratic.utils.qk_norm import L2Norm
+        init = trunc_normal_init_factory(std=0.02)
+        mask_cfg = (LazyConfig(GaussianModulationND)(
+            data_dim=2, num_channels=c1, min_attenuation_at_step=0.1, max_attenuation_at_limit=0.95,
+            init_extent=1.0, parametrization="direct") if window == 'gaussian' else LazyConfig(nn.Identity)())
+        norm_cfg = lambda: LazyConfig(RMSNorm)(dim=c1, eps=1e-6, use_quack=False)
+        self.norm1 = instantiate(norm_cfg())
+        self.mixer = instantiate(LazyConfig(QKVSequenceMixer)(
+            hidden_dim=c1,
+            mixer_cfg=LazyConfig(Hyena)(
+                global_conv_cfg=LazyConfig(CKConvND)(
+                    data_dim=2, hidden_dim=c1, fft_padding="zero",
+                    kernel_cfg=LazyConfig(SIRENKernelND)(
+                        data_dim=2, out_dim=c1, mlp_hidden_dim=kernel_hidden, num_layers=kernel_layers,
+                        embedding_dim=kernel_emb, omega_0=omega_0, L_cache=img_size, use_bias=True,
+                        hidden_omega_0=1.0),
+                    mask_cfg=mask_cfg, grid_type="double"),
+                short_conv_cfg=LazyConfig(nn.Conv2d)(
+                    in_channels=3 * c1, out_channels=3 * c1, kernel_size=3, groups=3 * c1, padding=1, bias=False),
+                gate_nonlinear_cfg=LazyConfig(nn.SiLU)(),
+                gate_nonlinear_2_cfg=LazyConfig(nn.Sigmoid)(),
+                pixelhyena_norm_cfg=norm_cfg(),
+                output_norm_cfg=norm_cfg(),
+                qk_norm_cfg=LazyConfig(L2Norm)()),
+            qkv_bias=False, out_proj_bias=False, init_method_in=init, init_method_out=init))
+        self.ls1 = LayerScale(c1, init_value=layer_scale_init)
+        self.norm2 = instantiate(norm_cfg())
+        self.mlp = instantiate(LazyConfig(MLP)(
+            dim=c1, activation="gelu", expansion_factor=float(mlp_ratio), bias=False,
+            dropout_cfg=LazyConfig(nn.Dropout)(p=0.0), init_method_in=init, init_method_out=init))
+        self.ls2 = LayerScale(c1, init_value=layer_scale_init)
+
+    def forward(self, x):
+        u = x.permute(0, 2, 3, 1)                      # (B,C,H,W) -> (B,H,W,C)
+        u = u + self.ls1(self.mixer(self.norm1(u)))
+        u = u + self.ls2(self.mlp(self.norm2(u)))
+        return u.permute(0, 3, 1, 2)
+
+
+class NVHyenaRepNCSPELAN4(nn.Module):
+    """HyenaRepNCSPELAN4 with cv_hyena replaced by NVHyenaBlock (nvSubquadratic operator). cv1-cv4, the concat+fuse
+    aggregation, hyena_sequential and hyena_residual are byte-identical to HyenaNDRepNCSPELAN4."""
+    def __init__(self, c1, c2, c3, c4, c5=1, img_size=20, mlp_ratio=4.0, hyena_sequential=False,
+                 use_fuse_gate=False, gate_reduction=16, hyena_residual='concat'):
+        super().__init__()
+        assert hyena_residual in ('concat', 'add'), hyena_residual
+        self.hyena_residual = hyena_residual
+        self.c = c3 // 2
+        self.cv1 = Conv(c1, c3, 1, 1)
+        self.cv2 = nn.Sequential(RepNCSP(c3 // 2, c4, c5), Conv(c4, c4, 3, 1))
+        self.cv3 = nn.Sequential(RepNCSP(c4, c4, c5), Conv(c4, c4, 3, 1))
+        self.hyena_sequential = hyena_sequential
+        hyena_c1 = c4 if hyena_sequential else self.c
+        self.cv_hyena = NVHyenaBlock(c1=hyena_c1, img_size=img_size, mlp_ratio=mlp_ratio)
+        concat_ch = c3 + 2 * c4 if hyena_residual == 'add' else c3 + 2 * c4 + hyena_c1
+        self.use_fuse_gate = use_fuse_gate
+        if use_fuse_gate:
+            r = max(concat_ch // gate_reduction, 1)
+            self.fuse_gate = nn.Sequential(nn.Conv2d(concat_ch, r, kernel_size=1), nn.SiLU(),
+                                           nn.Conv2d(r, concat_ch, kernel_size=1), nn.Sigmoid())
+        self.cv4 = Conv(concat_ch, c2, 1, 1)
+
+    def forward(self, x):
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in [self.cv2, self.cv3])
+        idx = 3 if self.hyena_sequential else 1
+        h = self.cv_hyena(y[idx])
+        if self.hyena_residual == 'add':
+            y[idx] = h
+        else:
+            y.append(h)
+        cat = torch.cat(y, 1)
+        if self.use_fuse_gate:
+            cat = cat * self.fuse_gate(cat)
+        return self.cv4(cat)
+
+
+class NVHyenaELAN1(nn.Module):
+    """ELAN1 analogue of NVHyenaRepNCSPELAN4 (cv2/cv3 are plain 3x3 Convs), as HyenaNDELAN1 relates to
+    HyenaNDRepNCSPELAN4."""
+    def __init__(self, c1, c2, c3, c4, img_size=20, mlp_ratio=4.0, hyena_sequential=False,
+                 use_fuse_gate=False, gate_reduction=16, hyena_residual='concat'):
+        super().__init__()
+        assert hyena_residual in ('concat', 'add'), hyena_residual
+        self.hyena_residual = hyena_residual
+        self.c = c3 // 2
+        self.cv1 = Conv(c1, c3, 1, 1)
+        self.cv2 = Conv(c3 // 2, c4, 3, 1)
+        self.cv3 = Conv(c4, c4, 3, 1)
+        self.hyena_sequential = hyena_sequential
+        hyena_c1 = c4 if hyena_sequential else self.c
+        self.cv_hyena = NVHyenaBlock(c1=hyena_c1, img_size=img_size, mlp_ratio=mlp_ratio)
+        concat_ch = c3 + 2 * c4 if hyena_residual == 'add' else c3 + 2 * c4 + hyena_c1
+        self.use_fuse_gate = use_fuse_gate
+        if use_fuse_gate:
+            r = max(concat_ch // gate_reduction, 1)
+            self.fuse_gate = nn.Sequential(nn.Conv2d(concat_ch, r, kernel_size=1), nn.SiLU(),
+                                           nn.Conv2d(r, concat_ch, kernel_size=1), nn.Sigmoid())
+        self.cv4 = Conv(concat_ch, c2, 1, 1)
+
+    def forward(self, x):
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in [self.cv2, self.cv3])
+        idx = 3 if self.hyena_sequential else 1
+        h = self.cv_hyena(y[idx])
+        if self.hyena_residual == 'add':
+            y[idx] = h
+        else:
+            y.append(h)
+        cat = torch.cat(y, 1)
+        if self.use_fuse_gate:
+            cat = cat * self.fuse_gate(cat)
+        return self.cv4(cat)
+
+
+_MAMBAYOLO_DIR = _Path(__file__).parent / 'mamba-yolo'
+if str(_MAMBAYOLO_DIR) not in _sys.path:
+    _sys.path.insert(0, str(_MAMBAYOLO_DIR))
+import ultralytics.nn.modules.mamba_yolo as _mamba_yolo_mod
+from ultralytics.nn.modules.mamba_yolo import SS2D, LSBlock, RGBlock, LayerNorm2d
+from mamba_ssm.ops.selective_scan_interface import (
+    selective_scan_fn as _mamba_ssm_selective_scan_fn,
+    selective_scan_ref as _mamba_ssm_selective_scan_ref,
+)
+
+
+class _StandardMambaSSMScan:
+    """
+    Adapter satisfying VMamba's own SelectiveScan.apply(u, delta, A, B, C, D,
+    delta_bias, delta_softplus, nrows, backnrows, oflex) calling convention
+    (confirmed directly from cross_selective_scan's own `selective_scan`
+    closure in common_utils_mbyolo.py), backed by the STANDARD mamba_ssm
+    package's own working compiled kernel (selective_scan_fn / selective_scan_cuda)
+    instead of the VMamba-specific selective_scan_cuda_core build, which is not
+    installed and not buildable in this environment (confirmed: NameError at
+    call time, no working fallback anywhere in the vendored code).
+
+    Same underlying selective-scan recurrence in both cases -- VMamba's own
+    compiled kernel just adds a couple of extra low-level performance
+    parameters (oflex, nrows/backnrows row-chunking hints) that the standard
+    kernel doesn't need; those are accepted here for signature compatibility
+    and otherwise unused, they do not change what gets computed.
+
+    Not a torch.autograd.Function subclass itself -- selective_scan_fn is
+    already a complete, self-contained autograd op (it wraps mamba_ssm's own
+    SelectiveScanFn.apply internally), so calling it from a plain adapter
+    method participates in autograd correctly with no manual ctx/backward
+    bookkeeping needed here.
+
+    Dispatches on u.is_cuda: GPU tensors (real training, after the model is
+    moved to device) use the fast compiled kernel (selective_scan_fn). CPU
+    tensors use the pure-PyTorch reference (selective_scan_ref, same call
+    signature, no compilation needed) instead -- required because yolo.py's
+    Model.__init__ runs its own internal stride-computation forward pass on a
+    plain CPU dummy tensor BEFORE the model is ever moved to a device
+    (confirmed: model = Model(cfg, ...).to(device), stride computed inside
+    Model.__init__, .to(device) only runs after). That happens on CPU for
+    every config, on every node -- not a node/environment problem, so SS2D
+    could never build at all without a CPU-compatible path here.
+
+    History on the compiled-kernel side, since this took two attempts: the
+    original mamba_ssm install in this environment (an editable install from
+    a vendored copy, version 1.1.1) loaded and dispatched correctly on a real
+    GPU tensor, but its compiled kernel failed with "CUDA error: no kernel
+    image is available for execution on the device" -- that specific build
+    simply didn't target this cluster's actual GPU architecture. Fixed by
+    installing a proper mamba-ssm release (2.2.4) via pip, which fetches
+    Tri Dao's own officially-built wheel from the project's GitHub releases
+    (matched to this environment's exact torch/CUDA/Python/ABI combination)
+    rather than compiling anything locally -- that wheel's kernel is expected
+    to cover standard modern GPU architectures. (Getting even that far
+    required installing cuda-nvcc 11.8 first, purely so mamba-ssm's own
+    install script could run `nvcc --version` to pick the right wheel URL --
+    it was hitting a NameError before that on a version-detection variable it
+    never got to set.)
+    """
+    @staticmethod
+    def apply(u, delta, A, B, C, D=None, delta_bias=None, delta_softplus=False,
+              nrows=1, backnrows=1, oflex=True):
+        scan = _mamba_ssm_selective_scan_fn if u.is_cuda else _mamba_ssm_selective_scan_ref
+        return scan(u, delta, A, B, C, D=D, z=None,
+                    delta_bias=delta_bias, delta_softplus=delta_softplus)
+
+
+# Redirect SS2D's own default scan kernel to the adapter above. SS2D.__init__
+# does NOT rely on forward_corev2's own default argument -- it explicitly bakes
+# in SelectiveScan=SelectiveScanCore via functools.partial at construction
+# time, looking up the module-global name SelectiveScanCore fresh from this
+# same mamba_yolo module namespace every time an SS2D is built (confirmed
+# directly: FORWARD_TYPES = dict(v2=partial(self.forward_corev2, ...,
+# SelectiveScan=SelectiveScanCore))). So the fix is a module-global name
+# reassignment here, done once at import time, before any SS2D is ever
+# constructed -- not a __defaults__ patch on the function object (which
+# doesn't affect this path at all, since partial() already captured whatever
+# SelectiveScanCore resolved to at __init__-call time going forward). SS2D's
+# forward(), the real 4-directional cross-scan (CrossScan/cross_selective_scan),
+# and every other line of its vendored implementation are completely
+# untouched by this -- only which compiled kernel the scan itself calls.
+_mamba_yolo_mod.SelectiveScanCore = _StandardMambaSSMScan
+
+
+class MambaSSMBlock(nn.Module):
+    """
+    Drop-in replacement for HyenaBlock using Mamba-YOLO's own SS2D operator
+    (unmodified architecture, only the underlying scan kernel redirected as
+    described above) -- for a "same architecture, swap the operator" test
+    against a real selective-state-space model, the same way HyenaNDBlock
+    does for the reference HyenaND operator.
+
+    Wrapped exactly the way Mamba-YOLO's own VSSBlock deploys SS2D (confirmed
+    directly from VSSBlock.forward): proj_conv -> LSBlock -> norm -> SS2D ->
+    residual (skip returns to the pre-LSBlock tensor, not to LSBlock's own
+    output -- VSSBlock's own choice, kept as-is here), then a second norm ->
+    RGBlock -> residual sublayer. LSBlock, RGBlock, LayerNorm2d, and SS2D
+    itself are all reused directly from the vendored mamba-yolo module, not
+    reimplemented -- only the projection is ours, since our GELAN wrapper
+    classes already hand cv_hyena a fixed channel count with no separate
+    in/out width change needed at this slot (unlike XSSBlock's own in_proj,
+    which exists because Mamba-YOLO's neck sites need width changes MambaSSMBlock
+    never has to make here).
+
+    d_state/ssm_ratio/ssm_rank_ratio/dt_rank/ssm_conv/forward_type all default
+    to Mamba-YOLO's own VSSBlock defaults (16, 2.0, 2.0, 'auto', 3, 'v2'),
+    confirmed directly from VSSBlock.__init__ -- used as-is, not tuned.
+    """
+    def __init__(self, c1, ssm_d_state=16, ssm_ratio=2.0, ssm_rank_ratio=2.0,
+                 ssm_dt_rank='auto', ssm_conv=3, ssm_conv_bias=True,
+                 forward_type='v2', mlp_ratio=4.0):
+        super().__init__()
+        self.norm = LayerNorm2d(c1)
+        self.ss2d = SS2D(d_model=c1, d_state=ssm_d_state, ssm_ratio=ssm_ratio,
+                          ssm_rank_ratio=ssm_rank_ratio, dt_rank=ssm_dt_rank,
+                          d_conv=ssm_conv, conv_bias=ssm_conv_bias, forward_type=forward_type)
+        self.lsblock = LSBlock(c1, c1)
+        self.norm2 = LayerNorm2d(c1)
+        self.mlp = RGBlock(in_features=c1, hidden_features=int(c1 * mlp_ratio), channels_first=False)
+
+    def forward(self, x):
+        X1 = self.lsblock(x)
+        x = x + self.ss2d(self.norm(X1))
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class MambaSSMRepNCSPELAN4(nn.Module):
+    """
+    HyenaRepNCSPELAN4 with cv_hyena replaced by MambaSSMBlock (Mamba-YOLO's own
+    SS2D operator) instead of our own HyenaBlock. cv1-cv4 (the CNN cascade),
+    the concat+fuse aggregation, hyena_sequential and hyena_residual are all
+    byte-identical to HyenaRepNCSPELAN4 -- see HyenaNDRepNCSPELAN4 for the same
+    pattern applied to the reference HyenaND operator.
+    """
+    def __init__(self, c1, c2, c3, c4, c5=1, ssm_d_state=16, ssm_ratio=2.0,
+                 ssm_rank_ratio=2.0, ssm_dt_rank='auto', ssm_conv=3, ssm_conv_bias=True,
+                 forward_type='v2', mlp_ratio=4.0, hyena_sequential=False,
+                 use_fuse_gate=False, gate_reduction=16, hyena_residual='concat'):
+        super().__init__()
+        assert hyena_residual in ('concat', 'add'), hyena_residual
+        self.hyena_residual = hyena_residual
+        self.c = c3 // 2
+        self.cv1 = Conv(c1, c3, 1, 1)
+        self.cv2 = nn.Sequential(RepNCSP(c3 // 2, c4, c5), Conv(c4, c4, 3, 1))
+        self.cv3 = nn.Sequential(RepNCSP(c4, c4, c5), Conv(c4, c4, 3, 1))
+        self.hyena_sequential = hyena_sequential
+        hyena_c1 = c4 if hyena_sequential else self.c
+        self.cv_hyena = MambaSSMBlock(c1=hyena_c1, ssm_d_state=ssm_d_state, ssm_ratio=ssm_ratio,
+                                       ssm_rank_ratio=ssm_rank_ratio, ssm_dt_rank=ssm_dt_rank,
+                                       ssm_conv=ssm_conv, ssm_conv_bias=ssm_conv_bias,
+                                       forward_type=forward_type, mlp_ratio=mlp_ratio)
+        if hyena_residual == 'add':
+            concat_ch = c3 + 2 * c4
+        else:
+            concat_ch = c3 + 2 * c4 + hyena_c1
+        self.use_fuse_gate = use_fuse_gate
+        if use_fuse_gate:
+            r = max(concat_ch // gate_reduction, 1)
+            self.fuse_gate = nn.Sequential(
+                nn.Conv2d(concat_ch, r, kernel_size=1),
+                nn.SiLU(),
+                nn.Conv2d(r, concat_ch, kernel_size=1),
+                nn.Sigmoid(),
+            )
+        self.cv4 = Conv(concat_ch, c2, 1, 1)
+
+    def forward(self, x):
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in [self.cv2, self.cv3])
+        idx = 3 if self.hyena_sequential else 1
+        h = self.cv_hyena(y[idx])
+        if self.hyena_residual == 'add':
+            y[idx] = h
+        else:
+            y.append(h)
+        cat = torch.cat(y, 1)
+        if self.use_fuse_gate:
+            cat = cat * self.fuse_gate(cat)
+        return self.cv4(cat)
+
+
+class MambaSSMELAN1(nn.Module):
+    """ELAN1 analogue of MambaSSMRepNCSPELAN4 -- see that class's docstring.
+    cv2/cv3 are plain 3x3 Convs (ELAN1's own branches) instead of RepNCSP
+    cascades, matching how HyenaELAN1 relates to HyenaRepNCSPELAN4."""
+    def __init__(self, c1, c2, c3, c4, ssm_d_state=16, ssm_ratio=2.0,
+                 ssm_rank_ratio=2.0, ssm_dt_rank='auto', ssm_conv=3, ssm_conv_bias=True,
+                 forward_type='v2', mlp_ratio=4.0, hyena_sequential=False,
+                 use_fuse_gate=False, gate_reduction=16, hyena_residual='concat'):
+        super().__init__()
+        assert hyena_residual in ('concat', 'add'), hyena_residual
+        self.hyena_residual = hyena_residual
+        self.c = c3 // 2
+        self.cv1 = Conv(c1, c3, 1, 1)
+        self.cv2 = Conv(c3 // 2, c4, 3, 1)
+        self.cv3 = Conv(c4, c4, 3, 1)
+        self.hyena_sequential = hyena_sequential
+        hyena_c1 = c4 if hyena_sequential else self.c
+        self.cv_hyena = MambaSSMBlock(c1=hyena_c1, ssm_d_state=ssm_d_state, ssm_ratio=ssm_ratio,
+                                       ssm_rank_ratio=ssm_rank_ratio, ssm_dt_rank=ssm_dt_rank,
+                                       ssm_conv=ssm_conv, ssm_conv_bias=ssm_conv_bias,
+                                       forward_type=forward_type, mlp_ratio=mlp_ratio)
+        if hyena_residual == 'add':
+            concat_ch = c3 + 2 * c4
+        else:
+            concat_ch = c3 + 2 * c4 + hyena_c1
+        self.use_fuse_gate = use_fuse_gate
+        if use_fuse_gate:
+            r = max(concat_ch // gate_reduction, 1)
+            self.fuse_gate = nn.Sequential(
+                nn.Conv2d(concat_ch, r, kernel_size=1),
+                nn.SiLU(),
+                nn.Conv2d(r, concat_ch, kernel_size=1),
+                nn.Sigmoid(),
+            )
+        self.cv4 = Conv(concat_ch, c2, 1, 1)
+
+    def forward(self, x):
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in [self.cv2, self.cv3])
+        idx = 3 if self.hyena_sequential else 1
+        h = self.cv_hyena(y[idx])
+        if self.hyena_residual == 'add':
+            y[idx] = h
+        else:
+            y.append(h)
+        cat = torch.cat(y, 1)
+        if self.use_fuse_gate:
+            cat = cat * self.fuse_gate(cat)
+        return self.cv4(cat)

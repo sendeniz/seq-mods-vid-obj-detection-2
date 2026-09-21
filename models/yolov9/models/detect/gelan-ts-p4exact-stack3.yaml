@@ -1,0 +1,57 @@
+# gelan-ts-p4exact + backbone P4 stacked x3 (RepNCSPELAN4 repeat count 1->3
+# at backbone index 6), mirroring Mamba-YOLO-T's own mechanism exactly: raw
+# backbone repeats [3,3,9,3] x depth_multiple=0.33 -> resolved [1,1,3,1],
+# confirmed directly from Mamba-YOLO-T.yaml. Only P4 stacks; P2/P3/P5 stay at
+# a single instance, same as Mamba-YOLO-T. The neck is NOT stacked either --
+# Mamba-YOLO-T's own XSSBlock sites (raw repeat 3 each) also resolve to 1 at
+# this depth_multiple, confirmed from the same file -- so leaving the neck at
+# n=1 here is the faithful match, not an oversight.
+#
+# Since this is a plain CNN baseline (not a Hyena/operator hybrid), stacking
+# the whole RepNCSPELAN4 via the yaml's own repeat count is exactly the right
+# mechanism -- no CNN/operator-depth conflation risk the way there was for
+# the Hyena hybrid backbone (that config mixes an operator branch with a CNN
+# cascade in one block; this one is 100% CNN, so "stack the whole block" and
+# "stack the CNN" are the same thing here).
+
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+
+anchors: 3
+
+backbone:
+  [
+   [-1, 1, Conv, [16, 3, 2]],                    # 0 stem (320x320, 16ch)
+   [-1, 1, Conv, [32, 3, 2]],                    # 1 P2 (160x160, 32ch)
+   [-1, 1, ELAN1, [32, 32, 16]],                 # 2
+   [-1, 1, AConv, [64]],                         # 3 P3 (80x80, 64ch)
+   [-1, 1, RepNCSPELAN4, [64, 64, 32, 3]],       # 4
+   [-1, 1, AConv, [128]],                        # 5 P4 (40x40, 128ch -- exact Mamba-YOLO-T match)
+   [-1, 3, RepNCSPELAN4, [128, 128, 64, 3]],     # 6 -- stacked x3, matching Mamba-YOLO-T's P4
+   [-1, 1, AConv, [256]],                        # 7 P5 (20x20, 256ch)
+   [-1, 1, RepNCSPELAN4, [256, 256, 128, 3]],    # 8
+  ]
+
+head:
+  [
+   [-1, 1, SPPELAN, [256, 128]],                 # 9
+
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],
+   [[-1, 6], 1, Concat, [1]],                    # 11 P5(256) + P4(128) = 384ch
+   [-1, 1, RepNCSPELAN4, [128, 128, 64, 3]],     # 12 FPN P4 (128ch, 40x40)
+
+   [-1, 1, nn.Upsample, [None, 2, 'nearest']],
+   [[-1, 4], 1, Concat, [1]],                    # 14 P4(128) + P3(64) = 192ch
+   [-1, 1, RepNCSPELAN4, [64, 64, 32, 3]],       # 15 FPN P3 (64ch, 80x80) -- P3 detection
+
+   [-1, 1, AConv, [48]],                         # 16
+   [[-1, 12], 1, Concat, [1]],                   # 17 P3(48) + FPN-P4(128) = 176ch
+   [-1, 1, RepNCSPELAN4, [128, 128, 64, 3]],     # 18 PAN P4 (128ch, 40x40) -- P4 detection
+
+   [-1, 1, AConv, [96]],                         # 19
+   [[-1, 9], 1, Concat, [1]],                    # 20 PAN-P4(96) + SPPELAN-P5(256) = 352ch
+   [-1, 1, RepNCSPELAN4, [256, 256, 128, 3]],    # 21 PAN P5 (256ch, 20x20) -- P5 detection
+
+   [[15, 18, 21], 1, DDetect, [nc]],             # 22
+  ]
