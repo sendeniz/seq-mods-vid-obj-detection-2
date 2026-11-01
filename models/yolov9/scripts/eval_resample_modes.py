@@ -4,6 +4,8 @@ Modes (all on the full val set, fp32):
   rect_bilinear : standard rectangular validation, stored positional grid bilinearly resized (current behaviour)
   rect_analytic : standard rectangular validation, positional features recomputed on the actual grid with an
                   isotropic (longer-side) coordinate pitch
+  rect_fixedpitch : standard rectangular validation, features recomputed on the actual grid with the BUILD-size coordinate
+                  pitch 1/(img_size-1): each pixel offset keeps its trained kernel weight (Wessels et al.'s scheme)
   square        : all images letterboxed to 640x640 -> every site sees its build size, no resampling at all
 Usage (from models/yolov9): python scripts/eval_resample_modes.py WEIGHTS DATA_YAML [--device 0] [--batch 32]
 Prints one 'RESULT run epoch mode mAP50-95 mAP50' line per mode.
@@ -43,7 +45,7 @@ run = os.path.basename(os.path.dirname(os.path.dirname(os.path.abspath(a.weights
 orig_loader, orig_backend = V.create_dataloader, V.DetectMultiBackend
 
 for name, resample, rect in [('rect_bilinear', 'bilinear', True), ('rect_analytic', 'analytic', True),
-                             ('square', 'bilinear', False)]:
+                             ('rect_fixedpitch', 'fixed_pitch', True), ('square', 'bilinear', False)]:
     def loader(*args, _rect=rect, **kw):
         if not _rect:
             kw['rect'] = False

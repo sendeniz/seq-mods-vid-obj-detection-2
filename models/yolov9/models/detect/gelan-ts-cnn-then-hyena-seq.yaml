@@ -1,0 +1,152 @@
+# EXPERIMENTAL / param-count probe only, not yet trained: "single path, no fusion"
+# design proposed 2026-09-26 -- Input -> CNN block -> Hyena block -> next CNN block,
+# with NO parallel branch and no concat/cv4 fusion at all (unlike HyenaRepNCSPELAN4/
+# HyenaELAN1, which run CNN and Hyena in parallel on the same input and fuse them).
+# Built at the exact same Mamba-YOLO-T-matched widths and Hyena hyperparameters
+# (filter_order=16, bands=1, kernel_layers=1, use_gate=True, bi_fusion='concat',
+# gate_order=2, decay_init/freq_init='log_spaced', causal_kernel=False) as
+# gelan-ts-hyena-hybrid-concat.yaml, so the only architectural difference from that
+# file is fused-parallel vs sequential-no-fusion -- every plain CNN block (ELAN1/
+# RepNCSPELAN4) here uses the SAME (c2,c3,c4[,c5]) as that file's corresponding
+# HyenaXXX block, and every added HyenaBlock uses the SAME (img_size, c1=that
+# stage's own output channel count) so this is a like-for-like parameter comparison,
+# not a differently-sized model.
+
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+anchors: 3
+backbone:
+- - -1
+  - 1
+  - Conv
+  - [16, 3, 2]
+- - -1
+  - 1
+  - Conv
+  - [32, 3, 2]
+- - -1
+  - 1
+  - ELAN1
+  - [32, 32, 16]
+- - -1
+  - 1
+  - HyenaBlock
+  - [160, 16, 1, 1, true, 1, false, true, concat, false, false, false, 1, 2, false,
+    32, false, isotropic, false, sine, log_spaced, log_spaced, 0.1, true, false]
+- - -1
+  - 1
+  - AConv
+  - [64]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [64, 64, 32, 3]
+- - -1
+  - 1
+  - HyenaBlock
+  - [80, 16, 1, 1, true, 1, false, true, concat, false, false, false, 1, 2, false,
+    32, false, isotropic, false, sine, log_spaced, log_spaced, 0.1, true, false]
+- - -1
+  - 1
+  - AConv
+  - [128]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [128, 128, 64, 3]
+- - -1
+  - 1
+  - HyenaBlock
+  - [40, 16, 1, 1, true, 1, false, true, concat, false, false, false, 1, 2, false,
+    32, false, isotropic, false, sine, log_spaced, log_spaced, 0.1, true, false]
+- - -1
+  - 1
+  - AConv
+  - [256]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [256, 256, 128, 3]
+- - -1
+  - 1
+  - HyenaBlock
+  - [20, 16, 1, 1, true, 1, false, true, concat, false, false, false, 1, 2, false,
+    32, false, isotropic, false, sine, log_spaced, log_spaced, 0.1, true, false]
+- - -1
+  - 1
+  - SPPELAN
+  - [256, 128]
+head:
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 9]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [128, 128, 64, 3]
+- - -1
+  - 1
+  - HyenaBlock
+  - [40, 16, 1, 1, true, 1, false, true, concat, false, false, false, 1, 2, false,
+    32, false, isotropic, false, sine, log_spaced, log_spaced, 0.1, true, false]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 6]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [64, 64, 32, 3]
+- - -1
+  - 1
+  - HyenaBlock
+  - [80, 16, 1, 1, true, 1, false, true, concat, false, false, false, 1, 2, false,
+    32, false, isotropic, false, sine, log_spaced, log_spaced, 0.1, true, false]
+- - -1
+  - 1
+  - AConv
+  - [48]
+- - [-1, 17]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [128, 128, 64, 3]
+- - -1
+  - 1
+  - HyenaBlock
+  - [40, 16, 1, 1, true, 1, false, true, concat, false, false, false, 1, 2, false,
+    32, false, isotropic, false, sine, log_spaced, log_spaced, 0.1, true, false]
+- - -1
+  - 1
+  - AConv
+  - [96]
+- - [-1, 12]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [256, 256, 128, 3]
+- - -1
+  - 1
+  - HyenaBlock
+  - [20, 16, 1, 1, true, 1, false, true, concat, false, false, false, 1, 2, false,
+    32, false, isotropic, false, sine, log_spaced, log_spaced, 0.1, true, false]
+- - [21, 25, 29]
+  - 1
+  - DDetect
+  - [nc]

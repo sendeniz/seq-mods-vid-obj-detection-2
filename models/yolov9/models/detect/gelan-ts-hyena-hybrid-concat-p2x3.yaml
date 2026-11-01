@@ -1,0 +1,126 @@
+# Same as gelan-ts-hyena-hybrid-concat.yaml (dual-path hybrid, Mamba-YOLO-T-matched
+# widths P2=32/P3=64/P4=128/P5=256), EXCEPT the P2 backbone stage (HyenaELAN1, the
+# highest-resolution/earliest stage) is repeated 3x instead of 1x. Tests the
+# hypothesis that extra depth helps more at early, high-resolution stages than at
+# later ones -- deliberately isolated to ONLY P2 (P3/P4/P5 untouched, still 1x) so any
+# effect can be attributed to this one change, not confounded with other stages.
+#
+# Verified via real model instantiation: 6,062,175 params (base 6,031,381 + 30,794,
+# ~+0.51%) -- still ~70K below Mamba-YOLO-T's own real instantiated count (6,131,704,
+# confirmed by building their actual Mamba-YOLO-T.yaml through their own vendored
+# ultralytics.nn.tasks.DetectionModel and summing real per-layer params -- their
+# README's own table figure of 5.8M is stale/rounded, not the true instantiated count).
+
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+anchors: 3
+backbone:
+- - -1
+  - 1
+  - Conv
+  - [16, 3, 2]
+- - -1
+  - 1
+  - Conv
+  - [32, 3, 2]
+- - -1
+  - 3
+  - HyenaELAN1
+  - [32, 32, 16, 160, 16, 1, 1, true, 1, false, true, concat, false, false, 1, 2,
+    true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false, concat]
+- - -1
+  - 1
+  - AConv
+  - [64]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [64, 64, 32, 3, 80, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - AConv
+  - [128]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [128, 128, 64, 3, 40, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - AConv
+  - [256]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [256, 256, 128, 3, 20, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - SPPELAN
+  - [256, 128]
+head:
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 6]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [128, 128, 64, 3, 40, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 4]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [64, 64, 32, 3, 80, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - AConv
+  - [48]
+- - [-1, 12]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [128, 128, 64, 3, 40, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - -1
+  - 1
+  - AConv
+  - [96]
+- - [-1, 9]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [256, 256, 128, 3, 20, 16, 1, 1, true, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat]
+- - [15, 18, 21]
+  - 1
+  - DDetect
+  - [nc]

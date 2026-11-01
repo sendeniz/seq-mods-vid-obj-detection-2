@@ -26,11 +26,45 @@ like S4ND does. The key advantages over S4ND for detection:
 """
 
 import math
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from models.common import Conv, RepNCSP
+
+# Temporary diagnostic instrumentation for the AMP/n_kernels NaN investigation.
+# Zero effect unless HYENA_NAN_HUNT=1 is set in the environment -- no-op check,
+# no behavior change, for every existing config. When enabled, the FIRST
+# non-finite tensor seen at any instrumented checkpoint (across the whole
+# model, any layer) gets reported with exactly which step produced it, the
+# input that fed it, and that same input replayed through the same op forced
+# to fp32 -- then raises to stop training immediately. Safe to delete once the
+# investigation concludes.
+_NAN_HUNT = os.environ.get('HYENA_NAN_HUNT', '0') == '1'
+_NAN_HUNT_CAUGHT = [False]  # module-level, shared across all HyenaBlock instances
+
+
+def _nan_hunt_check(tensor, name, op=None, op_input=None):
+    if not _NAN_HUNT or _NAN_HUNT_CAUGHT[0]:
+        return tensor
+    if torch.isfinite(tensor).all():
+        return tensor
+    _NAN_HUNT_CAUGHT[0] = True
+    n_bad = (~torch.isfinite(tensor)).sum().item()
+    print(f'[NAN HUNT] first non-finite tensor at step="{name}" '
+          f'shape={tuple(tensor.shape)} dtype={tensor.dtype} n_bad={n_bad}/{tensor.numel()}', flush=True)
+    if op is not None and op_input is not None:
+        try:
+            torch.save(op_input.detach().float().cpu(), f'/tmp/nan_hunt_input_{name.replace(" ", "_")}.pt')
+            with torch.autocast(device_type=tensor.device.type, enabled=False):
+                fp32_out = op(op_input.detach().float())
+            is_finite_fp32 = torch.isfinite(fp32_out).all().item()
+            print(f'[NAN HUNT] same input replayed through same op forced to fp32 -> '
+                  f'finite={is_finite_fp32}, max_abs={fp32_out.abs().max().item():.4e}', flush=True)
+        except Exception as e:
+            print(f'[NAN HUNT] fp32 replay failed: {e!r}', flush=True)
+    raise RuntimeError(f'[NAN HUNT] stopping at first non-finite step: {name}')
 
 
 class SineActivation(nn.Module):
@@ -108,14 +142,26 @@ def fftconv2d(u, h, D=None, causal=True):
 
     Under fp16/bf16 autocast the FFT cannot run in half precision (cuFFT only supports power-of-two sizes there and
     the 2x zero-padding makes them non-powers of two; complex-half ops are also unsupported), and the frequency-domain
-    product has a large dynamic range. So u, h and D are cast to float32, the convolution is done in float32, and the
-    result is cast back to u's dtype -- the same cast-up / cast-back scheme Wessels et al.'s nvSubquadratic uses.
-    With float32 inputs (fp32 training, evaluation) every cast is a no-op, so the output is bit-identical to
-    calling _fftconv2d_impl directly.
+    product has a large dynamic range. So u, h and D are cast to float32 and the convolution is done in float32.
+
+    Deliberately does NOT cast the result back down to u's dtype (unlike Wessels et al.'s nvSubquadratic, which
+    does cast back). Root-caused via direct live instrumentation (HYENA_NAN_HUNT): a handful of this op's output
+    values are legitimately large but finite in fp32 -- exceeding fp16's +-65504 range -- for an independently-
+    initialized kernel (confirmed at n_kernels=1 and n_kernels=3, never observed at the long-trained default
+    n_kernels=2, apparently just luck of which kernel's learned filter happens to peak that high). Forcing an
+    immediate fp16 downcast here turns that legitimate value into inf, which then poisons everything downstream.
+    Every call site in HyenaBlock.forward feeds this output into a LayerNorm (fuse_norm/post_fft_norm/
+    inter_gate_norm_*) before anything that actually needs fp16 touches it, and LayerNorm already promotes to
+    fp32 under autocast regardless of its input dtype -- so there is nothing to protect by downcasting early.
+    Letting the value stay in fp32 until that LayerNorm has safely rescaled it, then letting ambient autocast
+    downcast it lazily at the next fp16-covered op (always a Conv2d, always after the LayerNorm), fixes the
+    overflow at its source instead of clamping the symptom after the fact.
+    With float32 inputs (fp32 training, evaluation) this was already a no-op (u.dtype is already float32), so
+    fp32 training is bit-identical to before this change either way.
     """
     with torch.autocast(device_type=u.device.type, enabled=False):
         y = _fftconv2d_impl(u.float(), h.float(), None if D is None else D.float(), causal)
-    return y.to(u.dtype)
+    return y
 
 
 def _fftconv2d_impl(u, h, D=None, causal=True):
@@ -216,8 +262,41 @@ class Hyena2DFilter(nn.Module):
     def __init__(self, d_model, img_size, bands=1, filter_order=16, kernel_layers=2, w=1, learnable_pe=False,
                  use_multi_head_filter=False, filter_head_dim=32, drop_raw_coords=False,
                  decay_type='isotropic', kernel_activation='sine', decay_init='zero', freq_init='uniform',
-                 scale_init=0.1, share_kernel_activation=True, causal_kernel=True):
+                 scale_init=0.1, share_kernel_activation=True, causal_kernel=True, learnable_offset=False,
+                 siren_kernel=False):
         super().__init__()
+        # siren_kernel=False (default): kernel generated by our own Fourier-feature FFN (self.ffn
+        # or self.filter_heads below) -- base behavior, unchanged. siren_kernel=True: kernel
+        # generated by Wessel et al.'s real SIRENKernelND instead (vendored unmodified, their own
+        # real settings: hidden=32, 3 layers, embedding=32, omega_0=10 -- matching NVHyenaBlock's
+        # own defaults exactly, since this is specifically testing "their kernel generator vs
+        # ours" and shouldn't become a new tunable design space). Everything else in this filter
+        # (decay envelope, learnable_offset, causal_kernel) and everything in HyenaBlock around it
+        # (gating, short_conv/local_skip, channel_mix_ffn, fftconv2d, D-skip) stays exactly ours --
+        # isolates the kernel generator as the single changed variable. SIRENKernelND computes its
+        # own positional embedding internally from just the grid size, so it needs none of this
+        # filter's own z/grid_i/grid_j -- only the decay envelope still uses those, unchanged.
+        self.use_siren_kernel = siren_kernel
+        # learnable_offset=False (default): decay's reference point ("self tap") stays fixed
+        # at the grid's own centre/origin -- base behavior, unchanged, byte-identical.
+        # learnable_offset=True: adds two learnable scalars (one pair per filter instance, shared
+        # across all d_model channels) that shift WHERE the decay is strongest, instead of it
+        # always being the kernel's own pixel. Bounded via tanh so it can't drift outside the
+        # kernel's own represented grid. Initialized to 0 (tanh(0)=0), so training starts
+        # identical to learnable_offset=False and the optimizer decides whether to move it.
+        # Motivation: the FFN alone can already learn directionally-asymmetric weighting (confirmed
+        # via kernel spectral analysis -- real cross-shaped anisotropy in trained kernels), but its
+        # gradient at a given position is scaled by that position's own decay value (chain rule
+        # through h=FFN*decay), so positions far from centre get a systematically weaker training
+        # signal regardless of true usefulness -- the FFN can bias which nearby directions matter
+        # more, but can't easily overcome a decay that's still strongest at the kernel's own pixel
+        # the whole way out. A learnable offset instead shifts WHERE the decay is weakest, letting a
+        # kernel robustly specialize in one direction without fighting its own decay to get there.
+        self.learnable_offset = learnable_offset
+        self.max_offset = 0.5  # same coordinate scale as the centered grid's own half-span
+        if learnable_offset:
+            self.offset_i_raw = nn.Parameter(torch.zeros(1))
+            self.offset_j_raw = nn.Parameter(torch.zeros(1))
         assert kernel_activation in ('sine', 'gelu', 'damped_sine'), \
             f"kernel_activation must be 'sine', 'gelu', or 'damped_sine', got '{kernel_activation}'"
         self.kernel_activation = kernel_activation
@@ -249,6 +328,9 @@ class Hyena2DFilter(nn.Module):
         self.drop_raw_coords = drop_raw_coords
         # resample='bilinear' (default): off-build sizes bilinearly resize the stored positional grid.
         # resample='analytic': recompute the features on the new grid (see _analytic_features). Only affects
+        # resample='fixed_pitch': like 'analytic' but the coordinate pitch stays the build-size one, 1/(img_size-1), so every
+        # pixel offset keeps the kernel weight it had in training (larger maps extend the grid, smaller ones use its centre) --
+        # the scheme of Wessels et al.'s continuous kernel. Only affects
         # sizes != img_size, i.e. never training at the build size. Toggle with set_hyena_resample().
         self.resample = 'bilinear'
 
@@ -306,6 +388,23 @@ class Hyena2DFilter(nn.Module):
         # centred), so the decay peak automatically follows the grid
         dist = torch.sqrt(grid_i ** 2 + grid_j ** 2)   # (H, W)
         self.register_buffer('dist', dist)
+        # grid_i/grid_j registered as buffers only when something actually needs them later
+        # (decay_type='anisotropic', or learnable_offset -- which needs to recompute dist from
+        # a shifted grid rather than read the fixed buffer above). Everything else (every
+        # isotropic, learnable_offset=False config -- every model actually trained so far)
+        # never gets these buffers at all, exactly matching pre-learnable_offset behavior.
+        # persistent=False on top: these are purely deterministic (derived only from
+        # img_size/w at construction, never trained), so even when registered they shouldn't
+        # be saved/loaded as part of a checkpoint.
+        # Root-caused via a real resume crash this session (RuntimeError: missing key(s)
+        # ...grid_i/grid_j) after an earlier version of this change registered them
+        # unconditionally for every filter -- that broke resuming every already-trained
+        # isotropic checkpoint, which never had these keys, and slipped past this session's
+        # own param-count-only regression check (buffers don't count toward
+        # sum(p.numel() for p in model.parameters())).
+        if decay_type == 'anisotropic' or learnable_offset:
+            self.register_buffer('grid_i', grid_i, persistent=False)   # (H, W)
+            self.register_buffer('grid_j', grid_j, persistent=False)   # (H, W)
 
         # decay_type='isotropic' (default): one learnable decay rate per channel, applied to
         # the radially-symmetric dist above -- base behavior, unchanged.
@@ -331,8 +430,6 @@ class Hyena2DFilter(nn.Module):
         # -- this checks whether that constraint is earning its keep or just an artificial
         # restriction, independent of the shape questions the other variants test.
         if decay_type == 'anisotropic':
-            self.register_buffer('grid_i', grid_i)   # (H, W)
-            self.register_buffer('grid_j', grid_j)   # (H, W)
             self.log_decay_i = nn.Parameter(torch.zeros(d_model))
             self.log_decay_j = nn.Parameter(torch.zeros(d_model))
         elif decay_type == 'multiscale':
@@ -396,7 +493,19 @@ class Hyena2DFilter(nn.Module):
         # near-duplicates (verified via cosine similarity on trained P2 heads: ~0, i.e. heads do
         # diversify -- the open question this exact matching is meant to isolate is whether that
         # diversity helps once the capacity confound is removed).
-        if use_multi_head_filter:
+        if siren_kernel:
+            assert not use_multi_head_filter, "siren_kernel and use_multi_head_filter are mutually exclusive"
+            import sys as _siren_sys
+            from pathlib import Path as _SirenPath
+            _nvsubq_dir = _SirenPath(__file__).parent / 'nvsubquadratic'
+            if str(_nvsubq_dir) not in _siren_sys.path:
+                _siren_sys.path.insert(0, str(_nvsubq_dir))
+            from nvsubquadratic.modules.kernels_nd import SIRENKernelND
+            self.siren_kernel = SIRENKernelND(
+                data_dim=2, out_dim=d_model, mlp_hidden_dim=32, num_layers=3,
+                embedding_dim=32, omega_0=10.0, L_cache=img_size, use_bias=True, hidden_omega_0=1.0,
+            )
+        elif use_multi_head_filter:
             assert d_model % filter_head_dim == 0, \
                 f"d_model ({d_model}) must be divisible by filter_head_dim ({filter_head_dim})"
             n_heads = d_model // filter_head_dim
@@ -457,7 +566,8 @@ class Hyena2DFilter(nn.Module):
         # stored linspace grid exactly, and a non-square map keeps a circular kernel circular (the per-axis
         # normalisation of the bilinear path squashes the kernel along the shorter axis).
         dev, dt = self.z.device, self.z.dtype
-        L = max(H, W)
+        # 'analytic': pitch tied to the map's longer side; 'fixed_pitch': pitch of the build size, independent of H, W
+        L = self.img_size if self.resample == 'fixed_pitch' else max(H, W)
         ii = torch.arange(H, device=dev, dtype=dt)
         jj = torch.arange(W, device=dev, dtype=dt)
         if self.causal_kernel:
@@ -487,14 +597,14 @@ class Hyena2DFilter(nn.Module):
 
     def _forward(self, H, W):
         # resize positional encoding if the feature map size changed (e.g. rectangular input)
-        if (H != self.img_size or W != self.img_size) and self.resample == 'analytic' and not self.learnable_pe:
+        if (H != self.img_size or W != self.img_size) and self.resample in ('analytic', 'fixed_pitch') and not self.learnable_pe:
             z, grid_i, grid_j, dist = self._analytic_features(H, W)
         elif H != self.img_size or W != self.img_size:
             z = F.interpolate(
                 self.z.permute(2, 0, 1).unsqueeze(0),    # (1, emb_dim, H0, W0)
                 size=(H, W), mode='bilinear', align_corners=False
             ).squeeze(0).permute(1, 2, 0)                # (H, W, emb_dim)
-            if self.decay_type == 'anisotropic':
+            if self.decay_type == 'anisotropic' or self.learnable_offset:
                 grid_i = F.interpolate(
                     self.grid_i.unsqueeze(0).unsqueeze(0), size=(H, W),
                     mode='bilinear', align_corners=False
@@ -503,20 +613,51 @@ class Hyena2DFilter(nn.Module):
                     self.grid_j.unsqueeze(0).unsqueeze(0), size=(H, W),
                     mode='bilinear', align_corners=False
                 ).squeeze()                               # (H, W)
-            else:
+            if not self.learnable_offset and self.decay_type != 'anisotropic':
                 dist = F.interpolate(
                     self.dist.unsqueeze(0).unsqueeze(0),      # (1, 1, H0, W0)
                     size=(H, W), mode='bilinear', align_corners=False
                 ).squeeze()                                   # (H, W)
         else:
             z = self.z
-            if self.decay_type == 'anisotropic':
+            if self.decay_type == 'anisotropic' or self.learnable_offset:
                 grid_i, grid_j = self.grid_i, self.grid_j
-            else:
+            if not self.learnable_offset and self.decay_type != 'anisotropic':
                 dist = self.dist
 
+        if self.learnable_offset:
+            # shift WHERE the decay is strongest instead of it always being the kernel's own
+            # pixel -- bounded via tanh so it can't drift outside the kernel's own grid.
+            # Recomputed every forward call (cheap: two scalars, one sqrt over the grid) rather
+            # than cached, since the offset is a trained parameter that moves during training.
+            offset_i = self.max_offset * torch.tanh(self.offset_i_raw)
+            offset_j = self.max_offset * torch.tanh(self.offset_j_raw)
+            grid_i = grid_i - offset_i
+            grid_j = grid_j - offset_j
+            # eps under the sqrt: sqrt's gradient (x/sqrt(x^2+y^2)) is 0/0 at the exact
+            # point grid_i=grid_j=0 -- which the grid always passes through exactly at its
+            # own centre pixel before any offset is applied -- so without this the backward
+            # pass through dist produces NaN whenever offset_i_raw/offset_j_raw require grad.
+            dist = torch.sqrt(grid_i ** 2 + grid_j ** 2 + 1e-12)
+
         # generate full-rank 2D kernel from positional encodings
-        if self.use_multi_head_filter:
+        if self.use_siren_kernel:
+            # SIRENKernelND builds its own positional embedding internally from just the grid
+            # size -- doesn't use z at all. Returns (kernel, grid); kernel is
+            # (1, 2*H-1, 2*W-1, d_model) -- their own deliberate "double-sided, reaches the full
+            # extent in each direction" convention (confirmed from SIRENPositionalEmbeddingND's
+            # own docstring), NOT (1, H, W, d_model) the way a seq_lens=(H,W) call might suggest.
+            # Our own fftconv2d already does its own 2x zero-padding internally and expects a
+            # kernel the same (H, W) size as the feature map, so center-crop their wider output
+            # down to that size -- the centered crop of a "reaches the full extent both ways"
+            # kernel, same centered-kernel convention our own causal_kernel=False grid already
+            # uses (batch dim of 1 since no FiLM conditioning is passed; we deliberately don't
+            # use it).
+            siren_out, _ = self.siren_kernel((H, W))   # (1, 2H-1, 2W-1, d_model)
+            start_h, start_w = (H - 1) // 2, (W - 1) // 2
+            siren_out = siren_out[:, start_h:start_h + H, start_w:start_w + W, :]
+            h = siren_out.squeeze(0)   # (H, W, d_model)
+        elif self.use_multi_head_filter:
             h = torch.cat([head(z) for head in self.filter_heads], dim=-1)   # (H, W, d_model)
         else:
             h = self.ffn(z)    # (H, W, d_model)
@@ -558,9 +699,9 @@ class Hyena2DFilter(nn.Module):
 
 
 def set_hyena_resample(model, mode):
-    """Set the off-build-size positional resampling mode ('bilinear' or 'analytic') on every Hyena2DFilter in
-    `model`. Returns how many filters were switched. Only affects sizes != the build size."""
-    assert mode in ('bilinear', 'analytic'), mode
+    """Set the off-build-size positional resampling mode ('bilinear', 'analytic' or 'fixed_pitch') on every
+    Hyena2DFilter in `model`. Returns how many filters were switched. Only affects sizes != the build size."""
+    assert mode in ('bilinear', 'analytic', 'fixed_pitch'), mode
     n = 0
     for m in model.modules():
         if isinstance(m, Hyena2DFilter):
@@ -586,8 +727,31 @@ class HyenaBlock(nn.Module):
                  kernel_order=1, gate_order=2, use_multi_head_filter=False, filter_head_dim=32,
                  drop_raw_coords=False, decay_type='isotropic', use_residual_concat=False,
                  kernel_activation='sine', decay_init='zero', freq_init='uniform', scale_init=0.1,
-                 share_kernel_activation=True, causal_kernel=True):
+                 share_kernel_activation=True, causal_kernel=True, n_kernels=2, learnable_offset=False,
+                 local_skip=False, glu_ffn=False, siren_kernel=False):
         super().__init__()
+        # local_skip=False (default): short_conv's output directly replaces y, no residual of
+        # its own -- base behavior, unchanged. local_skip=True: wraps short_conv in its own
+        # residual (y = y + LayerNorm(short_conv(y))), matching Mamba-YOLO's LSBlock having an
+        # inner residual around its own local-conv stage that our short_conv lacked (see the
+        # HyenaBlock-vs-VSSBlock comparison). short_conv itself keeps its normal (default) init --
+        # the "starts as identity" property comes from zero-initing local_norm's own affine
+        # weight (gamma) instead, same convention as zero-initing a trailing BatchNorm's gamma
+        # in a standard ResNet residual branch, just using LayerNorm (consistent with every other
+        # norm in this block; no running-stat buffers, no train/eval mismatch, unlike BatchNorm).
+        # LayerNorm's size has to match short_conv's actual channel width, which differs between
+        # the gated (n_splits*c1) and ungated (c1) paths below -- set once short_conv exists.
+        self.local_skip = local_skip
+        # n_kernels: total number of parallel kernels (fwd + bwd + any beyond those two).
+        # default 2 reproduces existing behavior byte-for-byte (every formula below reduces
+        # to today's exact expression when n_kernels=2). Only meaningful with use_gate=True
+        # and bidirectional=True; asserted below rather than silently ignored.
+        self.n_kernels = n_kernels
+        if n_kernels > 2:
+            assert use_gate and bidirectional, (
+                "n_kernels>2 requires use_gate=True and bidirectional=True "
+                "(the ungated/non-bidirectional paths aren't generalized for it)"
+            )
         # causal_kernel=True (default) reproduces existing behaviour exactly; False makes
         # the FFT conv two-sided in both axes. Threaded to BOTH the filters (which centre
         # their positional grid/decay) and every fftconv2d call (which centres its crop) --
@@ -625,20 +789,62 @@ class HyenaBlock(nn.Module):
         # use_channel_mix_ffn=False (default): disabled, base neck behavior unchanged
         # use_channel_mix_ffn=True: needed for backbone use where no prior channel mixing exists
         self.use_channel_mix_ffn = use_channel_mix_ffn
+        # glu_ffn=False (default): plain 2-layer MLP (Conv1x1->GELU->Conv1x1), unchanged.
+        # glu_ffn=True: pure SwiGLU (Shazeer 2020, "GLU Variants Improve Transformer") -- fc1
+        # produces 2*hidden channels, split into (a, v); SiLU(a)*v gates v multiplicatively;
+        # fc2 projects back to c1. hidden = round(2 * (4*c1) / 3), the standard SwiGLU
+        # param-compensation ratio that keeps the two linear layers' total params equal to the
+        # plain 4x MLP above (both reduce to exactly 8*c1^2). Deliberately NO depthwise conv --
+        # Mamba-YOLO's own RGBlock bundles one in (dwconv(a)+a before gating), but that's a
+        # separate ingredient on top of GLU, not part of what GLU itself is; bundling it in
+        # here would confound two variables in one flag, the same mistake avoided for
+        # local_skip. If the dwconv addition is still worth testing, it should be its own
+        # separate flag on top of this, not folded into glu_ffn. No zero-init gating here,
+        # unlike local_skip: channel_mix_ffn's own plain version has never needed one
+        # (unconditionally present, normal init, trained successfully since early in this
+        # project) -- glu_ffn follows that same established precedent rather than local_skip's.
+        self.glu_ffn = glu_ffn
         if use_channel_mix_ffn:
             self.channel_mix_norm = nn.LayerNorm(c1)
-            self.channel_mix_ffn = nn.Sequential(
-                nn.Conv2d(c1, 4 * c1, kernel_size=1),   # expand channels 4x
-                nn.GELU(),
-                nn.Conv2d(4 * c1, c1, kernel_size=1),   # contract back to c1
-            )
+            if glu_ffn:
+                hidden = round(2 * (4 * c1) / 3)
+                self.ffn_fc1 = nn.Conv2d(c1, 2 * hidden, kernel_size=1)
+                self.ffn_fc2 = nn.Conv2d(hidden, c1, kernel_size=1)
+            else:
+                self.channel_mix_ffn = nn.Sequential(
+                    nn.Conv2d(c1, 4 * c1, kernel_size=1),   # expand channels 4x
+                    nn.GELU(),
+                    nn.Conv2d(4 * c1, c1, kernel_size=1),   # contract back to c1
+                )
 
-        # when bi_fusion='concat' we need a 1x1 conv to project 2C -> C after combining
-        # fwd and bwd outputs -- only created when bidirectional=True
+        # when bi_fusion='concat' we need a 1x1 conv to project N*C -> C after combining
+        # all kernel outputs -- only created when bidirectional=True. N = n_kernels
+        # (fwd + bwd + any beyond those two); n_kernels=2 gives N=2, identical to before.
         # fuse_norm stabilizes FFT output scale before the learned fusion to prevent collapse
+        n_bi_kernels = n_kernels
         if bidirectional and bi_fusion == 'concat':
-            self.fuse_bi = nn.Conv2d(2 * c1, c1, kernel_size=1)
-            self.fuse_norm = nn.LayerNorm(2 * c1)
+            self.fuse_bi = nn.Conv2d(n_bi_kernels * c1, c1, kernel_size=1)
+            self.fuse_norm = nn.LayerNorm(n_bi_kernels * c1)
+        else:
+            # concat+fuse_norm is skipped here (single kernel, or bi_fusion='add'), so without this
+            # there is NO normalization anywhere between the raw FFT-conv output and the rest of the
+            # fp16-autocast graph. A real training run (gelan-ts-hyena-hybrid-concat-p2x3-p3x3-nobidir,
+            # AMP, batch=64, real COCO) hit exactly this gap: one unnormalized overflow event corrupted
+            # a BatchNorm running-stat buffer (GradScaler only guards against bad *gradients*, not a
+            # NaN-producing forward pass poisoning BN buffers), and the whole model went permanently
+            # NaN by epoch 23. post_fft_norm restores the same implicit stabilization checkpoint that
+            # fuse_norm already provides for the concat path.
+            #
+            # post_fft_proj: concat's fuse_bi (N*C->C) is a learned transformation required by
+            # necessity (concat doubles channel width, something has to project back to C). add/
+            # bidirectional=False have no such width mismatch, so nothing structurally requires a
+            # conv here -- but without one, these paths get strictly less learned capacity at this
+            # step than concat does (LayerNorm only vs LayerNorm+learned mixing), confounding any
+            # comparison between kernel counts with "does the extra conv's capacity help" instead.
+            # A plain C->C 1x1 conv closes that gap so all three arms share the same post-fusion
+            # structure and only kernel count differs.
+            self.post_fft_norm = nn.LayerNorm(c1)
+            self.post_fft_proj = nn.Conv2d(c1, c1, kernel_size=1)
 
         # learnable 2D positional embedding -- zero-init so training starts identical to no-PE
         if use_pe:
@@ -654,11 +860,17 @@ class HyenaBlock(nn.Module):
             # gate_order < 2 means 0 FFT convs — degenerate, not useful
             assert gate_order >= 2, f"gate_order must be >= 2 when use_gate=True (got {gate_order})"
             n_gate_pairs = gate_order - 1
-            n_splits = (2 + 2 * n_gate_pairs) if bidirectional else (2 + n_gate_pairs)
+            # n_bi_kernels (= n_kernels, computed above) replaces the old hardcoded
+            # 2x -- n_kernels=2 gives n_bi_kernels=2, so this reduces to exactly
+            # 2 + 2*n_gate_pairs, identical to before.
+            n_splits = (2 + n_bi_kernels * n_gate_pairs) if bidirectional else (2 + n_gate_pairs)
             self.in_proj = nn.Conv2d(c1, n_splits * c1, kernel_size=1)
             self.out_proj = nn.Conv2d(c1, c1, kernel_size=1)
             self.short_conv = nn.Conv2d(n_splits * c1, n_splits * c1,
                                         kernel_size=3, padding=1, groups=n_splits * c1)
+            if local_skip:
+                self.local_norm = nn.LayerNorm(n_splits * c1)
+                nn.init.zeros_(self.local_norm.weight)   # bias already 0 by default
             # scaffolding for gate_order>2: LayerNorm between successive gate->FFT cycles,
             # giving each extra cycle the fresh normalization context that stacked Transformer
             # layers get but sequential depth within one block otherwise lacks. No-op at the
@@ -667,9 +879,18 @@ class HyenaBlock(nn.Module):
             self.inter_gate_norm_fwd = nn.ModuleList([nn.LayerNorm(c1) for _ in range(n_inter_norms)])
             if bidirectional:
                 self.inter_gate_norm_bwd = nn.ModuleList([nn.LayerNorm(c1) for _ in range(n_inter_norms)])
+                # one inter-norm group per extra kernel, same structure as fwd/bwd's own.
+                # n_kernels=2 -> empty ModuleList, no-op.
+                self.inter_gate_norm_extra = nn.ModuleList([
+                    nn.ModuleList([nn.LayerNorm(c1) for _ in range(n_inter_norms)])
+                    for _ in range(n_kernels - 2)
+                ])
         else:
             # no gating: short conv only processes c1 channels
             self.short_conv = nn.Conv2d(c1, c1, kernel_size=3, padding=1, groups=c1)
+            if local_skip:
+                self.local_norm = nn.LayerNorm(c1)
+                nn.init.zeros_(self.local_norm.weight)
 
         # filters: gate_order-1 for gated path (one per gate→FFT pair), kernel_order for ungated
         # defaults (gate_order=2, kernel_order=1): 1 filter each — identical to previous behavior
@@ -683,7 +904,8 @@ class HyenaBlock(nn.Module):
                 drop_raw_coords=drop_raw_coords, decay_type=decay_type,
                 kernel_activation=kernel_activation, decay_init=decay_init, freq_init=freq_init,
                 scale_init=scale_init, share_kernel_activation=share_kernel_activation,
-                causal_kernel=causal_kernel,
+                causal_kernel=causal_kernel, learnable_offset=learnable_offset,
+                siren_kernel=siren_kernel,
             ) for _ in range(n_filters)
         ])
         if bidirectional:
@@ -696,8 +918,29 @@ class HyenaBlock(nn.Module):
                     drop_raw_coords=drop_raw_coords, decay_type=decay_type,
                     kernel_activation=kernel_activation, decay_init=decay_init, freq_init=freq_init,
                     scale_init=scale_init, share_kernel_activation=share_kernel_activation,
-                    causal_kernel=causal_kernel,
+                    causal_kernel=causal_kernel, learnable_offset=learnable_offset,
+                    siren_kernel=siren_kernel,
                 ) for _ in range(n_filters)
+            ])
+            # n_kernels-2 additional kernel-groups beyond fwd/bwd, same construction as
+            # both -- each is its own independently-initialized Hyena2DFilter set, same as
+            # how fwd and bwd already differ only by independent random init (not by any
+            # genuine directionality, per the earlier discussion). n_kernels=2 ->
+            # empty ModuleList, no-op, identical to before.
+            self.hyena_filters_extra = nn.ModuleList([
+                nn.ModuleList([
+                    Hyena2DFilter(
+                        d_model=c1, img_size=img_size, bands=bands,
+                        filter_order=filter_order, kernel_layers=kernel_layers,
+                        w=w, learnable_pe=learnable_pe,
+                        use_multi_head_filter=use_multi_head_filter, filter_head_dim=filter_head_dim,
+                        drop_raw_coords=drop_raw_coords, decay_type=decay_type,
+                        kernel_activation=kernel_activation, decay_init=decay_init, freq_init=freq_init,
+                        scale_init=scale_init, share_kernel_activation=share_kernel_activation,
+                        causal_kernel=causal_kernel, learnable_offset=learnable_offset,
+                        siren_kernel=siren_kernel,
+                    ) for _ in range(n_filters)
+                ]) for _ in range(n_kernels - 2)
             ])
 
 
@@ -717,18 +960,33 @@ class HyenaBlock(nn.Module):
         y = self.norm(x_in.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
 
         if self.use_gate:
+            in_proj_input = y
             y = self.in_proj(y)       # (B, n_splits*C, H, W)
-            y = self.short_conv(y)    # (B, n_splits*C, H, W)
+            y = _nan_hunt_check(y, 'in_proj', self.in_proj, in_proj_input)
+            short_conv_input = y
+            if self.local_skip:
+                conv_out = self.short_conv(short_conv_input)
+                y = short_conv_input + self.local_norm(conv_out.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            else:
+                y = self.short_conv(y)    # (B, n_splits*C, H, W)
+            y = _nan_hunt_check(y, 'short_conv', self.short_conv, short_conv_input)
 
             D = self.D if self.use_d_skip else None
             n_gate_pairs = self.gate_order - 1
             if self.bidirectional:
-                # split: x0 | (gate_order-1) fwd gates | (gate_order-1) bwd gates | v
-                # gate_order=2 (default): (x0, x_fwd1, x_bwd1, v) -- identical to before
-                chunks = y.chunk(2 + 2 * n_gate_pairs, dim=1)
+                # split: x0 | (gate_order-1) fwd gates | (gate_order-1) bwd gates |
+                #        (gate_order-1) gates per extra kernel (n_kernels=2: none) | v
+                # gate_order=2, n_kernels=2 (default): (x0, x_fwd1, x_bwd1, v) -- identical to before
+                n_bi_kernels = self.n_kernels
+                chunks = y.chunk(2 + n_bi_kernels * n_gate_pairs, dim=1)
                 x0     = F.silu(chunks[0])
                 x_fwds = [F.silu(chunks[1 + o]) for o in range(n_gate_pairs)]
                 x_bwds = [F.silu(chunks[1 + n_gate_pairs + o]) for o in range(n_gate_pairs)]
+                # n_kernels=2 -> x_extras=[] and the loops below never run, identical to before
+                x_extras = [
+                    [F.silu(chunks[1 + (2 + k) * n_gate_pairs + o]) for o in range(n_gate_pairs)]
+                    for k in range(self.n_kernels - 2)
+                ]
                 v      = chunks[-1]
 
                 y_fwd = v
@@ -741,13 +999,35 @@ class HyenaBlock(nn.Module):
                     y_bwd = fftconv2d(y_bwd * x_bwds[o], self.hyena_filters_bwd[o](H, W), D, causal=self.causal_kernel)
                     if o < n_gate_pairs - 1:
                         y_bwd = self.inter_gate_norm_bwd[o](y_bwd.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+                y_extras = []
+                for k in range(self.n_kernels - 2):
+                    y_extra = v
+                    for o in range(n_gate_pairs):
+                        y_extra = fftconv2d(y_extra * x_extras[k][o], self.hyena_filters_extra[k][o](H, W), D, causal=self.causal_kernel)
+                        if o < n_gate_pairs - 1:
+                            y_extra = self.inter_gate_norm_extra[k][o](y_extra.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+                    y_extras.append(y_extra)
+
+                y_fwd = _nan_hunt_check(y_fwd, 'y_fwd (post-fftconv2d)')
+                y_bwd = _nan_hunt_check(y_bwd, 'y_bwd (post-fftconv2d)')
+                for ki, y_extra in enumerate(y_extras):
+                    y_extras[ki] = _nan_hunt_check(y_extra, f'y_extra[{ki}] (post-fftconv2d)')
 
                 if self.bi_fusion == 'concat':
-                    cat_feat = torch.cat([y_fwd, y_bwd], dim=1)
+                    cat_feat = torch.cat([y_fwd, y_bwd] + y_extras, dim=1)
                     cat_feat = self.fuse_norm(cat_feat.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+                    cat_feat = _nan_hunt_check(cat_feat, 'fuse_norm')
+                    fuse_bi_input = cat_feat
                     y = self.fuse_bi(cat_feat)
+                    y = _nan_hunt_check(y, 'fuse_bi', self.fuse_bi, fuse_bi_input)
                 else:
                     y = y_fwd + y_bwd
+                    for y_extra in y_extras:
+                        y = y + y_extra
+                    y_normed = self.post_fft_norm(y.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+                    y_normed = _nan_hunt_check(y_normed, 'post_fft_norm')
+                    y = self.post_fft_proj(y_normed)
+                    y = _nan_hunt_check(y, 'post_fft_proj', self.post_fft_proj, y_normed)
             else:
                 # split: x0 | (gate_order-1) gates | v
                 # gate_order=2 (default): (x0, x1, v) -- identical to before
@@ -761,15 +1041,23 @@ class HyenaBlock(nn.Module):
                     y_fwd = fftconv2d(y_fwd * x_gates[o], self.hyena_filters_fwd[o](H, W), D, causal=self.causal_kernel)
                     if o < n_gate_pairs - 1:
                         y_fwd = self.inter_gate_norm_fwd[o](y_fwd.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-                y = y_fwd
+                y = self.post_fft_proj(self.post_fft_norm(y_fwd.permute(0, 2, 3, 1)).permute(0, 3, 1, 2))
 
             # x0 is the final gate -- gives the operator its non-linear character
             y = y * x0
+            y = _nan_hunt_check(y, 'y*x0 (final gate)')
             # y = F.gelu(y)  # optional GELU after gating (commented out, marginal difference)
+            out_proj_input = y
             y = self.out_proj(y)
+            y = _nan_hunt_check(y, 'out_proj', self.out_proj, out_proj_input)
 
         else:
-            y = self.short_conv(y)
+            if self.local_skip:
+                short_conv_input = y
+                conv_out = self.short_conv(short_conv_input)
+                y = short_conv_input + self.local_norm(conv_out.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            else:
+                y = self.short_conv(y)
             D = self.D if self.use_d_skip else None
 
             # kernel_order FFT conv passes chained without gates -- kernel_order=1 identical to before
@@ -787,8 +1075,9 @@ class HyenaBlock(nn.Module):
                     y = self.fuse_bi(cat_feat)
                 else:
                     y = y_fwd + y_bwd
+                    y = self.post_fft_proj(self.post_fft_norm(y.permute(0, 2, 3, 1)).permute(0, 3, 1, 2))
             else:
-                y = y_fwd
+                y = self.post_fft_proj(self.post_fft_norm(y_fwd.permute(0, 2, 3, 1)).permute(0, 3, 1, 2))
 
             # y = F.gelu(y)  # optional GELU (commented out, marginal difference)
 
@@ -800,14 +1089,23 @@ class HyenaBlock(nn.Module):
         else:
             # additive residual: x = x + block(norm(x)), same as ViT wrapper
             y = y + residual
+        y = _nan_hunt_check(y, 'residual_add')
 
         # channel mixing FFN -- applied after residual, same pattern as S4ND/MambND/Hyena
         # prenorm -> expand -> GELU -> contract -> residual add
         # if use_channel_mix_ffn=False (default) this is skipped entirely, base behavior preserved
         if self.use_channel_mix_ffn:
-            y = y + self.channel_mix_ffn(
-                self.channel_mix_norm(y.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-            )
+            ffn_input = self.channel_mix_norm(y.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            ffn_input = _nan_hunt_check(ffn_input, 'channel_mix_norm')
+            if self.glu_ffn:
+                a, v = self.ffn_fc1(ffn_input).chunk(2, dim=1)
+                gated = F.silu(a) * v
+                ffn_out = self.ffn_fc2(gated)
+                ffn_out = _nan_hunt_check(ffn_out, 'channel_mix_ffn', self.ffn_fc2, gated)
+            else:
+                ffn_out = self.channel_mix_ffn(ffn_input)
+                ffn_out = _nan_hunt_check(ffn_out, 'channel_mix_ffn', self.channel_mix_ffn, ffn_input)
+            y = y + ffn_out
 
         return y
 
@@ -936,7 +1234,8 @@ class HyenaRepNCSPELAN4(nn.Module):
                  kernel_order=1, gate_order=2, use_fuse_gate=False, gate_reduction=16,
                  hyena_sequential=False, decay_type='isotropic', kernel_activation='sine',
                  decay_init='zero', freq_init='uniform', scale_init=0.1, share_kernel_activation=True,
-                 use_dual_hyena=False, causal_kernel=True, hyena_residual='concat', hyena_depth=1):
+                 use_dual_hyena=False, causal_kernel=True, hyena_residual='concat', hyena_depth=1,
+                 n_kernels=2, learnable_offset=False, local_skip=False, glu_ffn=False, siren_kernel=False):
         super().__init__()
         assert hyena_residual in ('concat', 'add'), hyena_residual
         self.hyena_residual = hyena_residual
@@ -957,7 +1256,8 @@ class HyenaRepNCSPELAN4(nn.Module):
                 decay_type=decay_type, kernel_activation=kernel_activation,
                 decay_init=decay_init, freq_init=freq_init, scale_init=scale_init,
                 share_kernel_activation=share_kernel_activation,
-                causal_kernel=causal_kernel,
+                causal_kernel=causal_kernel, n_kernels=n_kernels, learnable_offset=learnable_offset,
+                local_skip=local_skip, glu_ffn=glu_ffn, siren_kernel=siren_kernel,
             )
 
         # hyena_depth=1 (default): cv_hyena is a single HyenaBlock, byte-identical to
@@ -1064,7 +1364,8 @@ class HyenaELAN1(nn.Module):
                  kernel_order=1, gate_order=2, use_fuse_gate=False, gate_reduction=16,
                  hyena_sequential=False, decay_type='isotropic', kernel_activation='sine',
                  decay_init='zero', freq_init='uniform', scale_init=0.1,
-                 share_kernel_activation=True, causal_kernel=True, hyena_residual='concat'):
+                 share_kernel_activation=True, causal_kernel=True, hyena_residual='concat',
+                 n_kernels=2, learnable_offset=False, local_skip=False, glu_ffn=False, siren_kernel=False):
         super().__init__()
         assert hyena_residual in ('concat', 'add'), hyena_residual
         self.hyena_residual = hyena_residual
@@ -1083,7 +1384,8 @@ class HyenaELAN1(nn.Module):
             decay_type=decay_type, kernel_activation=kernel_activation,
             decay_init=decay_init, freq_init=freq_init, scale_init=scale_init,
             share_kernel_activation=share_kernel_activation,
-            causal_kernel=causal_kernel,
+            causal_kernel=causal_kernel, n_kernels=n_kernels, learnable_offset=learnable_offset,
+            local_skip=local_skip, glu_ffn=glu_ffn, siren_kernel=siren_kernel,
         )
         # see HyenaRepNCSPELAN4 for why 'add' replaces the stream rather than summing onto it
         concat_ch = (c3 + 2 * c4) if hyena_residual == 'add' else (c3 + 2 * c4 + hyena_c1)

@@ -1,0 +1,111 @@
+# Same topology as gelan-ts-hyena-backbone-cnnneck-p2x3-p3x3-p4x2(-localskip-gluffn).yaml
+# (Hyena-only backbone, 3/3/2/1 stacking, plain CNN neck), EXCEPT cv_hyena at every
+# backbone site is NVHyenaBlock (Wessel et al.'s real nvsubquadratic Hyena-ND operator,
+# vendored unmodified -- SIREN kernel, Gaussian window, LayerScale, RMSNorm, their own real
+# settings) instead of our own HyenaBlock. Same "same architecture, swap only the operator"
+# pattern as MambaSSMRepNCSPELAN4/MambaSSMELAN1 do for Mamba-YOLO-T's SS2D. Deliberately does
+# NOT carry over local_skip/glu_ffn -- those are our own additions to our own HyenaBlock, not
+# part of Wessel's real architecture; adding them here would stop testing "their real
+# operator" and start testing "their operator plus our own improvements", defeating the
+# comparison's purpose. NVHyenaBlock's own settings are left exactly as already ported
+# (img_size per site, mlp_ratio=4.0 default) -- only the topology (widths/stacking) changes
+# to match our own best model's backbone exactly.
+
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+anchors: 3
+backbone:
+- - -1
+  - 1
+  - Conv
+  - [16, 3, 2]
+- - -1
+  - 1
+  - Conv
+  - [32, 3, 2]
+- - -1
+  - 3
+  - NVHyenaELAN1
+  - [32, 32, 16, 160, 4.0, false, false, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [64]
+- - -1
+  - 3
+  - NVHyenaRepNCSPELAN4
+  - [64, 64, 32, 3, 80, 4.0, false, false, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [128]
+- - -1
+  - 2
+  - NVHyenaRepNCSPELAN4
+  - [128, 128, 64, 3, 40, 4.0, false, false, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [256]
+- - -1
+  - 1
+  - NVHyenaRepNCSPELAN4
+  - [256, 256, 128, 3, 20, 4.0, false, false, 16, concat]
+- - -1
+  - 1
+  - SPPELAN
+  - [256, 128]
+head:
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 6]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [128, 128, 64, 3]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 4]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [64, 64, 32, 3]
+- - -1
+  - 1
+  - AConv
+  - [48]
+- - [-1, 12]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [128, 128, 64, 3]
+- - -1
+  - 1
+  - AConv
+  - [96]
+- - [-1, 9]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [256, 256, 128, 3]
+- - [15, 18, 21]
+  - 1
+  - DDetect
+  - [nc]

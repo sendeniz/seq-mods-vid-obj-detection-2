@@ -4,7 +4,15 @@ data/images/*
 data/labels/*
 data/LICENSE
 data/coco/*
+
+# Archives / large binary bundles -- gitignore only matches by name/extension,
+# not actual size, so this catches common archive types but won't stop someone
+# committing a large file under another extension (e.g. a stray .npy dump)
 *.tar.gz
+*.tar
+*.zip
+*.7z
+*.rar
 
 #ignore wandb yolo logs
 models/yolov9/wandb/*
@@ -42,8 +50,12 @@ venv/
 # Python wheels
 *.whl
 
-# training outputs
-models/yolov9/train/
+# training outputs (any depth -- the old exact-path rule missed nested ones,
+# e.g. models/yolov9/models/mamba-yolo/train/)
+**/train/
+
+# diagnostic/debug run logs (slurm's own .out/.err are handled separately below)
+*.log
 
 # tensorboard
 events.out.tfevents.*
@@ -69,3 +81,9 @@ tea_debug.log
 # CIFAR data ignored anywhere in repo at any depth
 cifar-10-batches-py/
 **/cifar-10-batches-py/
+
+# Manim folder entirely (source + renders -- supersedes the old renders-only rule)
+manim/
+
+# Rendered media output
+media/

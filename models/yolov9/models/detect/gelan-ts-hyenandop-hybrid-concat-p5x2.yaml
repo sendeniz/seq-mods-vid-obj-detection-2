@@ -1,0 +1,107 @@
+# Same as gelan-ts-hyenandop-hybrid-concat.yaml (Zimerman & Wolf operator swap),
+# EXCEPT the P5 backbone stage (HyenaNDRepNCSPELAN4, the 256-channel stage) is
+# repeated 2x instead of 1x. Isolated to the backbone P5 occurrence only (no
+# other P5-width site exists in this topology). Mirrors
+# gelan-ts-cnnstack-p5x2.yaml's stage+count choice (the CNN-only baseline's own
+# closest-to-6.1M-without-exceeding pick) but with Zimerman & Wolf's HyenaNDBlock
+# instead of plain CNN -- a param-count search candidate for this operator, not
+# an assumption that P5x2 is also optimal here.
+
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+anchors: 3
+backbone:
+- - -1
+  - 1
+  - Conv
+  - [16, 3, 2]
+- - -1
+  - 1
+  - Conv
+  - [32, 3, 2]
+- - -1
+  - 1
+  - HyenaNDELAN1
+  - [32, 32, 16, 160, 2, 64, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [64]
+- - -1
+  - 1
+  - HyenaNDRepNCSPELAN4
+  - [64, 64, 32, 3, 80, 2, 64, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [128]
+- - -1
+  - 1
+  - HyenaNDRepNCSPELAN4
+  - [128, 128, 64, 3, 40, 2, 64, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [256]
+- - -1
+  - 2
+  - HyenaNDRepNCSPELAN4
+  - [256, 256, 128, 3, 20, 2, 64, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - SPPELAN
+  - [256, 128]
+head:
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 6]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaNDRepNCSPELAN4
+  - [128, 128, 64, 3, 40, 2, 64, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 4]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaNDRepNCSPELAN4
+  - [64, 64, 32, 3, 80, 2, 64, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [48]
+- - [-1, 12]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaNDRepNCSPELAN4
+  - [128, 128, 64, 3, 40, 2, 64, 4.0, false, true, 16, concat]
+- - -1
+  - 1
+  - AConv
+  - [96]
+- - [-1, 9]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - HyenaNDRepNCSPELAN4
+  - [256, 256, 128, 3, 20, 2, 64, 4.0, false, true, 16, concat]
+- - [15, 18, 21]
+  - 1
+  - DDetect
+  - [nc]

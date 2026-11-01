@@ -1,0 +1,106 @@
+\documentclass[11pt,aspectratio=169]{beamer}
+\usetheme{default}
+\usecolortheme{default}
+\setbeamertemplate{navigation symbols}{}
+
+\usepackage{tikz}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usetikzlibrary{arrows.meta, positioning, fit, backgrounds}
+
+% same accent colors used throughout the Anim.3 slide deck
+\definecolor{kernelblue}{RGB}{60,140,255}
+\definecolor{ffnyellow}{RGB}{233,179,51}
+\definecolor{decayviolet}{RGB}{178,102,255}
+\definecolor{neutralgrey}{RGB}{90,90,90}
+
+\title{How the Kernel Is Built}
+\subtitle{z(p,q) $\rightarrow$ FFN $\rightarrow$ Decay $\rightarrow$ Kernel}
+\author{}
+\date{}
+
+\begin{document}
+
+\begin{frame}[t]
+\vspace{-0.3cm}
+\begin{center}
+{\Large \textbf{How the Kernel Is Built}}\\[2pt]
+{\small \color{neutralgrey} Kernel$(p,q)$ = FFN$(z(p,q))$ $\times$ Decay$(p,q)$}
+\end{center}
+\vspace{0.15cm}
+
+% ---------- pipeline diagram ----------
+\begin{center}
+\resizebox{0.95\textwidth}{0.38\textheight}{%
+\begin{tikzpicture}[
+  node distance=0.55cm and 0.75cm,
+  box/.style={draw, rounded corners, align=center, font=\small, minimum height=0.85cm, inner sep=4pt},
+  raw/.style={box, draw=neutralgrey, fill=neutralgrey!8},
+  enc/.style={box, draw=neutralgrey, fill=neutralgrey!15},
+  ffnbox/.style={box, draw=ffnyellow, fill=ffnyellow!15, text=black},
+  decbox/.style={box, draw=decayviolet, fill=decayviolet!15, text=black},
+  kerbox/.style={box, draw=kernelblue, fill=kernelblue!15, text=black},
+  arr/.style={-{Stealth[length=2mm]}, thick},
+  lbl/.style={font=\scriptsize, color=neutralgrey}
+]
+
+\node[raw] (raw) {raw $(p,q)$\\[-2pt]\scriptsize just coordinate indices,\\[-2pt]\scriptsize no image content};
+
+\node[enc, above right=0.35cm and 1.1cm of raw] (enc) {positional encoding\\[-2pt]$z(p,q)$, 6 components};
+\node[ffnbox, right=1.0cm of enc] (ffn) {FFN\\[-2pt]\scriptsize (SIREN, sine-activated MLP)};
+\node[kerbox, right=1.35cm of ffn, yshift=-0.75cm] (ker) {Kernel$(p,q)$\\[-2pt]\scriptsize FFN$(z(p,q)) \times$ Decay$(p,q)$};
+
+\node[decbox, below right=0.35cm and 1.1cm of raw] (dec) {Decay$(p,q)$\\[-2pt]\scriptsize $\exp(-\mathrm{rate}\cdot\mathrm{dist}(p,q))$\\[-2pt]\scriptsize learnable rate, per channel};
+
+\draw[arr] (raw) -- (enc);
+\draw[arr] (enc) -- (ffn);
+\draw[arr] (ffn.east) -- ++(0.35,0) |- (ker.west);
+\draw[arr] (raw) -- (dec);
+\draw[arr] (dec.east) -- ++(0.35,0) |- (ker.west);
+
+\end{tikzpicture}%
+}
+\end{center}
+
+\vspace{0.1cm}
+\begin{columns}[t,onlytextwidth]
+
+% ---------- z(p,q) column ----------
+\begin{column}{0.33\textwidth}
+{\small \textbf{\color{neutralgrey} $z(p,q)$: 6 numbers}}
+\begin{itemize}\setlength\itemsep{0pt}\footnotesize
+  \item[] raw $p$, raw $q$
+  \item[] $\cos(2\pi p)$, $\sin(2\pi p)$
+  \item[] $\cos(2\pi q)$, $\sin(2\pi q)$
+\end{itemize}
+{\scriptsize\color{neutralgrey} Fixed, same for every channel --\\not learned, not per-channel.}
+\end{column}
+
+% ---------- FFN column ----------
+\begin{column}{0.33\textwidth}
+{\small \textbf{\color{ffnyellow!70!black} FFN's job}}
+\begin{itemize}\setlength\itemsep{0pt}\footnotesize
+  \item[] regress a \emph{function}: position $\rightarrow$ kernel value
+  \item[] never sees the image
+  \item[] trained only via gradients from the final loss, back through the conv
+\end{itemize}
+\end{column}
+
+% ---------- Decay column ----------
+\begin{column}{0.33\textwidth}
+{\small \textbf{\color{decayviolet!70!black} Decay's job}}
+\begin{itemize}\setlength\itemsep{0pt}\footnotesize
+  \item[] one learnable rate per channel
+  \item[] init: log-spaced, rate $\in[0.4, 3.0]$
+  \item[] shapes how local vs.\ global each channel is
+\end{itemize}
+\end{column}
+
+\end{columns}
+
+\vspace{0.15cm}
+{\scriptsize \color{neutralgrey} Kernel is LTI: fixed once trained, identical for every input image -- $(p,q)$ never touches image data at any point in this pipeline.}
+
+\end{frame}
+
+\end{document}

@@ -475,6 +475,16 @@ class BaseTrainer:
 
         import pandas as pd  # scope for faster 'import ultralytics'
 
+        # Capture the active wandb run id (if any) so resuming can reattach to the
+        # same run instead of wb.py's on_pretrain_routine_start starting a brand
+        # new, disconnected one. Reuses wb.py's own guarded import (None if wandb
+        # isn't installed/enabled) rather than re-importing wandb directly here.
+        try:
+            from ultralytics.utils.callbacks.wb import wb as _wb
+            wandb_id = _wb.run.id if _wb is not None and _wb.run else None
+        except ImportError:
+            wandb_id = None
+
         # Serialize ckpt to a byte buffer once (faster than repeated torch.save() calls)
         buffer = io.BytesIO()
         torch.save(
@@ -488,6 +498,7 @@ class BaseTrainer:
                 "train_args": vars(self.args),  # save as dict
                 "train_metrics": {**self.metrics, **{"fitness": self.fitness}},
                 "train_results": {k.strip(): v for k, v in pd.read_csv(self.csv).to_dict(orient="list").items()},
+                "wandb_id": wandb_id,
                 "date": datetime.now().isoformat(),
                 "version": __version__,
                 "license": "AGPL-3.0 (https://ultralytics.com/license)",
@@ -663,6 +674,17 @@ class BaseTrainer:
                     if k in overrides:
                         setattr(self.args, k, overrides[k])
 
+                # Read the checkpoint's saved wandb run ID NOW, before on_pretrain_routine_start
+                # (called from _setup_train) fires and wb.py initializes a wandb run. The old
+                # approach read this in resume_training(), called AFTER on_pretrain_routine_start
+                # -- by then wb.py had already started a fresh run with no ID to resume, making
+                # that read a no-op. This is why every resume so far has still split into a new
+                # wandb run despite the save-side fix (checkpoint's "wandb_id" field) working.
+                try:
+                    self.wandb_id = torch.load(last, map_location="cpu", weights_only=False).get("wandb_id")
+                except Exception:
+                    self.wandb_id = None
+
             except Exception as e:
                 raise FileNotFoundError(
                     "Resume checkpoint not found. Please pass a valid checkpoint to resume from, "
@@ -674,6 +696,10 @@ class BaseTrainer:
         """Resume YOLO training from given epoch and best fitness."""
         if ckpt is None or not self.resume:
             return
+        # Redundant with check_resume()'s earlier read (which runs before wb.py's
+        # on_pretrain_routine_start, unlike this one) -- kept as a harmless no-op
+        # fallback in case resume_training() is ever reached without check_resume().
+        self.wandb_id = ckpt.get("wandb_id")
         best_fitness = 0.0
         start_epoch = ckpt.get("epoch", -1) + 1
         if ckpt.get("optimizer", None) is not None:

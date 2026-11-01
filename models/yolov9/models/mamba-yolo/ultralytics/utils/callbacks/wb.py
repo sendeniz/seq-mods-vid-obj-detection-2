@@ -109,7 +109,24 @@ def _log_plots(plots, step):
 
 def on_pretrain_routine_start(trainer):
     """Initiate and start project if module is present."""
-    wb.run or wb.init(project=trainer.args.project or "YOLOv8", name=trainer.args.name, config=vars(trainer.args))
+    # trainer.args.project is the save-dir path, already resolved to an absolute
+    # path by this point (e.g. /home/.../mamba-yolo/train) -- wandb project names
+    # can't contain '/', so use just the basename ("train") for the wandb side
+    # while leaving trainer.args.project itself untouched for the save-dir logic.
+    from pathlib import Path
+    wandb_project = Path(trainer.args.project).name if trainer.args.project else "YOLOv8"
+    # On resume, trainer.check_resume() stashes the prior run's wandb id on the
+    # trainer (read from the checkpoint's own "wandb_id" field, see
+    # Trainer.save_model) -- BEFORE this callback fires, which matters: it used to
+    # be read in resume_training(), called too late (after this function already
+    # ran and started a fresh run). Passing it here with resume="allow" reattaches
+    # to that same run instead of starting a new, disconnected one with the same
+    # display name.
+    resume_id = getattr(trainer, "wandb_id", None)
+    wb.run or wb.init(
+        project=wandb_project, name=trainer.args.name, config=vars(trainer.args),
+        id=resume_id, resume="allow" if resume_id else None,
+    )
 
 
 def on_fit_epoch_end(trainer):

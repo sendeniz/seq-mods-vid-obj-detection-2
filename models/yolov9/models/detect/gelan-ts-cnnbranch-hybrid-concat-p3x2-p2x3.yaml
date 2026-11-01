@@ -1,0 +1,105 @@
+# Same as gelan-ts-cnnbranch-hybrid-concat.yaml (dual-path CNN+CNN confound control),
+# EXCEPT BOTH the P3 backbone stage (CNNRepNCSPELAN4, 2x) AND the P2 backbone stage
+# (CNNELAN1, 3x) are stacked together. P3x2 alone (6,006,111) was the best single-
+# stage match found (125,593 below the 6,131,704 target); P2's marginal cost is
+# cheap (~15,349/repeat) and low-risk of overshoot, so stacking it on top of P3x2
+# should close more of the remaining gap without the overshoot risk P4/P5 showed.
+
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+anchors: 3
+backbone:
+- - -1
+  - 1
+  - Conv
+  - [16, 3, 2]
+- - -1
+  - 1
+  - Conv
+  - [32, 3, 2]
+- - -1
+  - 3
+  - CNNELAN1
+  - [32, 32, 16, 1, 1.0, true, 16, concat, true]
+- - -1
+  - 1
+  - AConv
+  - [64]
+- - -1
+  - 2
+  - CNNRepNCSPELAN4
+  - [64, 64, 32, 3, 1, 0.75, true, 16, concat, true]
+- - -1
+  - 1
+  - AConv
+  - [128]
+- - -1
+  - 1
+  - CNNRepNCSPELAN4
+  - [128, 128, 64, 3, 1, 0.75, true, 16, concat, true]
+- - -1
+  - 1
+  - AConv
+  - [256]
+- - -1
+  - 1
+  - CNNRepNCSPELAN4
+  - [256, 256, 128, 3, 1, 0.75, true, 16, concat, true]
+- - -1
+  - 1
+  - SPPELAN
+  - [256, 128]
+head:
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 6]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - CNNRepNCSPELAN4
+  - [128, 128, 64, 3, 1, 0.75, true, 16, concat, true]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 4]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - CNNRepNCSPELAN4
+  - [64, 64, 32, 3, 1, 0.75, true, 16, concat, true]
+- - -1
+  - 1
+  - AConv
+  - [48]
+- - [-1, 12]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - CNNRepNCSPELAN4
+  - [128, 128, 64, 3, 1, 0.75, true, 16, concat, true]
+- - -1
+  - 1
+  - AConv
+  - [96]
+- - [-1, 9]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - CNNRepNCSPELAN4
+  - [256, 256, 128, 3, 1, 0.75, true, 16, concat, true]
+- - [15, 18, 21]
+  - 1
+  - DDetect
+  - [nc]

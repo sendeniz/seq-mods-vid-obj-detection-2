@@ -1,0 +1,123 @@
+# More faithful version of gelan-ts-hyena-backbone-cnnneck-p2x3-p3x3-p4x2-localskip-gluffn-
+# sirenkernel.yaml for testing "is our kernel better than Wessel's" specifically. That earlier
+# config kept bidirectional=True (two independent SIREN instances, fwd+bwd, fused via a
+# learned 1x1 conv) and local_skip=True -- neither of which Wessel's own Hyena-ND has at all
+# (confirmed directly from hyena_nd.py: one single global-conv path, no multi-kernel/fusion
+# concept, no residual around short_conv). That meant we were testing their kernel generator
+# duplicated and fused by machinery built around OUR OWN kernel's design, not theirs.
+#
+# This version: bidirectional=False (one kernel path, matching their one global-conv path)
+# and local_skip=False (matching their lack of a local residual) -- bi_fusion becomes moot
+# once bidirectional=False (nothing to fuse, not consulted at all) so its literal value here
+# is inert. glu_ffn and siren_kernel stay True; everything else (topology, widths, gating,
+# short_conv, channel_mix_ffn's own structure, hyena_residual -- which is about combining
+# cv_hyena with the parallel CNN cascade, something Wessel's architecture has no equivalent
+# concept for either way) is unchanged. This is the real, single-variable "our kernel vs
+# Wessel's kernel" comparison.
+
+nc: 80
+depth_multiple: 1.0
+width_multiple: 1.0
+anchors: 3
+backbone:
+- - -1
+  - 1
+  - Conv
+  - [16, 3, 2]
+- - -1
+  - 1
+  - Conv
+  - [32, 3, 2]
+- - -1
+  - 3
+  - HyenaELAN1
+  - [32, 32, 16, 160, 16, 1, 1, false, 1, false, true, concat, false, false, 1, 2,
+    true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false, concat,
+    2, false, false, true, true]
+- - -1
+  - 1
+  - AConv
+  - [64]
+- - -1
+  - 3
+  - HyenaRepNCSPELAN4
+  - [64, 64, 32, 3, 80, 16, 1, 1, false, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat, 1, 2, false, false, true, true]
+- - -1
+  - 1
+  - AConv
+  - [128]
+- - -1
+  - 2
+  - HyenaRepNCSPELAN4
+  - [128, 128, 64, 3, 40, 16, 1, 1, false, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat, 1, 2, false, false, true, true]
+- - -1
+  - 1
+  - AConv
+  - [256]
+- - -1
+  - 1
+  - HyenaRepNCSPELAN4
+  - [256, 256, 128, 3, 20, 16, 1, 1, false, 1, false, true, concat, false, false, 1,
+    2, true, 16, false, isotropic, sine, log_spaced, log_spaced, 0.1, true, false,
+    false, concat, 1, 2, false, false, true, true]
+- - -1
+  - 1
+  - SPPELAN
+  - [256, 128]
+head:
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 6]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [128, 128, 64, 3]
+- - -1
+  - 1
+  - nn.Upsample
+  - [None, 2, nearest]
+- - [-1, 4]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [64, 64, 32, 3]
+- - -1
+  - 1
+  - AConv
+  - [48]
+- - [-1, 12]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [128, 128, 64, 3]
+- - -1
+  - 1
+  - AConv
+  - [96]
+- - [-1, 9]
+  - 1
+  - Concat
+  - [1]
+- - -1
+  - 1
+  - RepNCSPELAN4
+  - [256, 256, 128, 3]
+- - [15, 18, 21]
+  - 1
+  - DDetect
+  - [nc]
